@@ -1,0 +1,220 @@
+# LeRobot Viewer 操作说明
+
+LeRobot Viewer 在本地浏览器中查看、剪辑和导出 LeRobot v2.1 与 v3.0 数据集。左侧是数据目录，中央嵌入 Rerun，底部是剪辑时间轴，右侧显示当前帧的数据。先配置工作台环境就能打开项目。两个 LeRobot 环境用于可选的官方读取器回读。
+
+## 用 Miniconda 配置工作台
+
+以下命令适用于 Apple Silicon macOS 和常见的 Ubuntu x86_64 环境。先安装对应架构的 Miniconda，打开能运行 `conda` 的终端。若安装在 `~/miniconda3` 且当前终端尚未初始化，可运行 `source ~/miniconda3/etc/profile.d/conda.sh`。首次安装需要访问 conda-forge、PyPI 和 npm。[Miniconda 官方说明](https://docs.anaconda.com/miniconda/) · [Conda 环境管理](https://docs.conda.io/projects/conda/en/stable/user-guide/tasks/manage-environments.html)
+
+```bash
+conda create -n lerobot-viewer -c conda-forge --override-channels \
+  python=3.12 nodejs=22 pip 'av>=14' 'ffmpeg=*=gpl_*'
+conda activate lerobot-viewer
+
+cd "/Users/leo/Desktop/vla_test/viewer"
+python -m pip install -e .
+npm install
+npm run build
+```
+
+在 Ubuntu 上把 `cd` 后的路径换成该机器的 `viewer` 项目目录。工作台的 Python 依赖由 `pyproject.toml` 管理，前端依赖由 `package.json` 管理。`npm run build` 会先从已安装的 Rerun 包复制本地 WASM，再生成 `dist/`。工作台环境负责读取 Parquet、解码和重编码视频，以及提供网页和 API。
+
+这里让 Conda 在同一环境中解析 PyAV 和 FFmpeg。RGB 视频导出用 `libx264`，12 位单通道深度视频用 `libx265`，并要求支持 `gray12le`。Conda 命令中的构建标签 `gpl_*` 对应包含这两个编码器的 FFmpeg 变体。[conda-forge PyAV 构建配方](https://github.com/conda-forge/av-feedstock/blob/main/recipe/meta.yaml) · [conda-forge FFmpeg 构建脚本](https://github.com/conda-forge/ffmpeg-feedstock/blob/main/recipe/build.sh)
+
+## 启动服务与打开数据
+
+从 `viewer/` 启动服务。左侧文件夹树从项目的父目录开始，例如 `/Users/leo/Desktop/vla_test`。可浏览服务进程有权限读取的任意文件夹，包括其他磁盘或挂载目录。
+
+```bash
+conda activate lerobot-viewer
+cd "/Users/leo/Desktop/vla_test/viewer"
+
+python -m lerobot_viewer
+```
+
+打开本地工作台后，在左侧单击文件夹名称可选中并展开，双击可进入该文件夹。用向上箭头回到上一级，也可输入绝对路径或 `~/datasets` 这类路径，再按回车或点击「定位」。[本地工作台](http://127.0.0.1:8765/)
+
+点击「打开此文件夹」后，服务会扫描所选位置并显示识别到的 LeRobot 数据集。展开数据集，选择一条 episode 即可编辑。点击「更换文件夹」可重新定位，侧栏只显示当前数据目录。
+
+终端保持开启。结束时在启动服务的终端按 `Ctrl+C`。用同一个状态目录启动并重新选择原文件夹，即可继续原来的工程。更新网页源码后，从项目目录重新执行 `npm run build`，重启后端并刷新页面。
+
+按上述方式启动时，`viewer/.viewer/workbench.sqlite3` 保存目录索引与剪辑工程，`viewer/.viewer/recordings/` 保存按需生成的预览，`viewer/.viewer/exports/` 是默认导出目录。
+
+| 可选参数 | 用法 |
+| --- | --- |
+| `--root` | 可选的启动预选目录。传入多个时首个目录在启动后显示。省略时在网页左侧选择。 |
+| `--state` | 指定 SQLite 和预览缓存目录，默认是启动目录下的 `.viewer/`。以后使用同一路径可继续编辑。 |
+| `--output` | 指定导出父目录，默认是状态目录下的 `exports/`。填写的导出名称会成为其中的一个新目录，导出位置须在参与剪辑的源数据集之外。 |
+| `--web` | 指定包含 `index.html` 的构建目录，默认使用项目里的 `dist/`。 |
+| `--port` | 指定仅在本机监听的端口，默认 `8765`。 |
+| `--robot-profiles` | 指向机器人配置 JSON，用于定义字段单位、动作时序和可选的 URDF 映射。 |
+| `--reader-v21-python` / `--reader-v30-python` | 指向对应 LeRobot 环境中 Python 的绝对路径。 |
+
+如果后端运行在 Ubuntu 工作站，先在工作站上构建前端并启动服务，再在 Mac 的另一个终端建立端口转发。左侧显示工作站上的目录，输入的路径也在工作站上解析。[本地工作台](http://127.0.0.1:8765/)
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 YOUR_USER@YOUR_SERVER
+```
+
+开发前端时也可保留后端进程，在另一终端进入同一个 `viewer/` 目录运行下列命令，并打开 [Vite 开发页](http://127.0.0.1:5173/)。当前 `vite.config.ts` 将 `/api` 转发到 `127.0.0.1:8765`。开发模式使用这个后端端口。
+
+```bash
+conda activate lerobot-viewer
+npm run dev -- --port 5173 --strictPort
+```
+
+## 给导出配置官方 LeRobot 回读
+
+只需要哪个格式的官方回读就建哪个环境。这里选用 `lerobot==0.3.3` 对应 v2.1，`lerobot==0.4.0` 对应 v3.0。两个版本各放一个环境，工作台会用传入的解释器启动独立的读取进程。工作台的浏览、剪辑和导出本身使用项目内的读写实现，平时只需激活 `lerobot-viewer`。[v2.1 读取器源码](https://github.com/huggingface/lerobot/blob/v0.3.3/src/lerobot/datasets/lerobot_dataset.py) · [v3.0 读取器源码](https://github.com/huggingface/lerobot/blob/v0.4.0/src/lerobot/datasets/lerobot_dataset.py)
+
+```bash
+conda create -n lerobot-reader-v21 -c conda-forge --override-channels python=3.10 pip
+conda run -n lerobot-reader-v21 python -m pip install 'lerobot==0.3.3'
+
+conda create -n lerobot-reader-v30 -c conda-forge --override-channels python=3.10 pip
+conda run -n lerobot-reader-v30 python -m pip install 'lerobot==0.4.0'
+```
+
+然后在启动命令里加上两个解释器的路径。若只配置了一个读取器，保留对应的一项即可。
+
+```bash
+conda activate lerobot-viewer
+cd "/Users/leo/Desktop/vla_test/viewer"
+
+VIEWER_PY21="$(conda run -n lerobot-reader-v21 python -c 'import sys; print(sys.executable)')"
+VIEWER_PY30="$(conda run -n lerobot-reader-v30 python -c 'import sys; print(sys.executable)')"
+
+python -m lerobot_viewer \
+  --reader-v21-python "$VIEWER_PY21" \
+  --reader-v30-python "$VIEWER_PY30"
+```
+
+官方回读阶段以离线模式打开已写出的数据，核对 episode 数、帧数，以及每条导出 episode 首尾帧的相机数据。实际运行的读取器版本须与导出格式一致。
+
+## 网页操作
+
+1. **打开示教。** 从左侧文件夹树打开目录，再展开识别出来的数据集并选择一条 episode。可按数据集名或编号搜索，也可在数据集页筛出有异常的 episode。「结构通过」表示目录和元数据快检通过。浏览时发现的解码问题会按相机、源文件和受影响的源数据行记录。
+2. **定位与剪辑。** 在「原始」和「剪辑预览」之间切换。点时间标尺定位，按住 `Shift` 拖标尺可以选区。片段边缘可拖动，片段本身可拖动调整顺序。用目录条目旁的 `+`，或把 episode 拖到时间轴上，可选择一段兼容示教加入工程。
+3. **删除静帧。** 在「剪辑预览」中点击时间轴工具栏上方的「一键删除静帧」。连续至少三帧的关节角完全相同时，会在「静帧」轨标出这一段。左键点击标注后，选「确定删除」同步移除中间的视频帧和数据行，保留首尾两帧。选「取消标注」可以保留整段并移除标记。删除可撤销，后续标注会随时间轴前移。
+4. **修改当前帧。** 暂停播放，在剪辑预览中展开右侧的状态、动作或位姿字段。对数字和布尔字段修改后点「保存本帧」。面板显示原值、当前值和源帧信息。支持撤销和重做，修改随工程自动保存到 SQLite。
+5. **检查接头。** 点击时间轴上接头标记，查看相邻画面及配置中的状态变化限制。导出时会拆开未经确认的接头，以及需要按任务变化或时间不连续切分的片段。
+6. **另存数据集。** 点击「导出」，选择格式和输出名称。格式默认沿用源版本。窗口会显示任务状态和最终目录，可取消正在进行的导出。
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `Space` / `←` / `→` | 播放或暂停、上一帧、下一帧。 |
+| `I` / `O` | 设置选区入点和出点。出点包含当前帧。 |
+| `X` | 在播放头切开。 |
+| `Delete` / `Backspace` | 删除选区。空选区时可删除选中的片段。 |
+| `⌘Z` / `Ctrl+Z` | 撤销。加 `Shift` 重做。 |
+
+帧索引从 0 开始。加入片段时填写的结束帧采用半开区间，例如 `[60,90)` 取源第 60 到 89 帧。源数据只读。要编辑已导出的副本，可在左侧通过路径定位并打开输出目录。
+
+### 接头、动作与训练索引
+
+- **生成有效起点索引**保留导出片段中的行，并标记会越过 episode 边界或使用无效动作的训练起点。观测和动作偏移应与训练器实际取样的偏移一致，单位为帧。单帧策略可从 `0` 开始。使用上一帧与当前帧的观测，并预测当前至后两帧的动作时，可填观测 `-1,0`、动作 `0,1,2`。
+- **要求所有动作可直接使用**会在导出器识别到无效转移时拒绝导出。已声明的动作时序会参与这项判断。常见例子是增量动作仍指向已被剪去的后继帧。
+- 训练端需要显式应用 `viewer/valid_starts.parquet`。`lerobot_viewer/training.py` 的 `ValidStartsDataset(dataset, export_root)` 可包裹完整的 LeRobot 数据集。它把过滤后的采样序号映射到完整数据集的全局行号，再调用原数据集的取样逻辑。创建 LeRobot 数据集时，仍要传入策略实际使用的时间偏移。
+
+| 每次导出随附的文件 | 内容 |
+| --- | --- |
+| `viewer/provenance.jsonl` | 每一行的源数据集、源 episode、帧号、时间戳、相机 PTS 和字段修改记录。 |
+| `viewer/valid_starts.parquet` | 全局索引、episode 内索引、是否可作为训练起点，以及动作是否被标记为无效。 |
+| `viewer/manifest.json` | 导出使用的工程修订、版本、帧数、动作和观测偏移、回读状态及输出路径。 |
+| `viewer/official-readback.log` | 配置了相应版本的官方读取器并通过回读时，随导出保留的日志。 |
+
+### 配置机器人字段
+
+从示例创建自己的 JSON，用 `--robot-profiles /absolute/path/to/robot-profiles.json` 加载。最外层键可用 `meta/info.json` 中的 `robot_type` 或数据集绝对路径。绝对路径的配置优先。`fields` 里填写原有字段名、分量名、单位、坐标系和四元数分量索引。`poses` 和 `joints` 决定 Rerun 中的位姿及关节映射。使用 URDF 时填入服务端能读到的绝对路径。[机器人配置模板](robot-profiles.example.json)
+
+静帧检测优先比较 `joints` 中指定的关节分量。未配置时，先寻找 `observation.joint_angles`、`observation.joint_positions` 或 `observation.qpos` 一类数值字段，再采用未标记为位姿的数值型 `observation.state`。如果 `observation.state` 混有位姿、夹爪或其他量，在 `joints` 中列出要参与比较的全部关节角分量。
+
+`action_alignment` 有 `unknown`、`same_frame` 和 `next_frame` 三种值。根据采集定义填写。`seam_limits` 可以按字段给出最大允许变化量，沿用源字段的量纲。例如，关节字段存的是弧度，限值也填弧度。
+
+## 技术原理
+
+```mermaid
+flowchart LR
+    D["本地 LeRobot 数据"] --> F["格式解析与时间对齐"]
+    F --> A["FastAPI"]
+    A <--> S["SQLite 工程与目录索引"]
+    A --> P["按需生成 RRD 预览"]
+    P --> R["浏览器中的 Rerun"]
+    U["目录树、时间轴、帧编辑栏"] <--> A
+    U <--> R
+    A --> E["后台导出任务"]
+    E --> O["新 LeRobot 数据集与来源记录"]
+```
+
+- **目录索引。** FastAPI 按需分页读取用户浏览的服务器目录。点击「打开此文件夹」时才启动后台扫描，并将识别到的数据集位置、episode 元数据和异常写入 SQLite，供剪辑工程定位源数据。浏览器只渲染视口附近的目录行。扫描时检查元数据和文件引用，打开示教后才读取相机画面。
+- **格式差异。** v2.1 通过 `episodes.jsonl` 定位每条示教的 Parquet 和各路视频。v3.0 从 episode 元数据分片读取数据文件编号、全局行范围以及每路视频在共享 MP4 中的开始与结束时间。两种版本统一转换成源行与媒体引用。[LeRobot v3.0 存储布局](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)
+- **精确同步。** 以 Parquet 数据行为时间轴基准。PyAV 用 `PTS × time_base` 换算实际展示时间，再减去视频流的时间原点。v3.0 先把相机在分片中的偏移加到 episode 的局部时间，再匹配画面。当前容差是 `0.49 / FPS` 秒。超出容差或无法解码的画面会标为异常。同一数据行中存储的图像按行读取。[PyAV 时间基准](https://pyav.basswood-io.com/docs/stable/api/time.html)
+- **预览与工程。** 时间轴和右栏按工程修订请求数据。后端按最多 120 帧的窗口生成 RRD，将视频画面、曲线和可用的三维数据记到整数 `edit_frame` 时间轴上。浏览器通过 Rerun 的播放控制与事件接口同步播放头。SQLite 保存片段的源区间、顺序、修订值、接头决定和撤销历史。[Rerun 网页集成](https://rerun.io/docs/viewer/integrations/embed-web) · [Rerun Web Viewer 接口源码](https://github.com/rerun-io/rerun/blob/0.44.0/rerun_js/web-viewer/index.ts)
+- **静帧检测。** 后端按当前剪辑顺序读取 Parquet 关节角并应用工程里的逐帧修改，对数值作精确比较。关节角缺失或非有限时中断连续区间。候选使用半开区间。例如标注 `[12,17)` 时，保留时间轴第 12 和 16 帧，使用区间删除操作移除第 13 到 15 帧。手动编辑使工程修订变化后，可重新检测。
+- **导出。** 后台任务按提交时的工程修订读取原始数据和真实画面。它重建帧号、时间戳、任务映射与统计，重新编码选中的视频帧。v2.1 按 episode 写文件，v3.0 还写共享分片及偏移。任务在临时目录写出并回读验证视频的帧数和时间，成功后将目录改名为最终输出名。
+
+## 源码文件职责
+
+### 项目入口与配置
+
+| 文件 | 作用 |
+| --- | --- |
+| `README.md` | 操作、环境配置、技术原理和文件索引。 |
+| `pyproject.toml` | Python 版本、服务依赖和 `lerobot-viewer` 命令入口。 |
+| `package.json` | React、Vite、Rerun Web Viewer 依赖及 `dev`、`build` 脚本。 |
+| `tsconfig.json` | TypeScript 的编译目标、JSX 和模块解析设置。 |
+| `vite.config.ts` | Vite 开发服务与 API 代理，定义前端构建设置。 |
+| `index.html` | 网页文档和挂载 React 的根节点。 |
+| `scripts/prepare-rerun.mjs` | 从 npm 依赖中复制 Rerun 的 WASM 到 `public/rerun/`。 |
+| `robot-profiles.example.json` | 机器人字段、单位、位姿与关节映射配置模板。 |
+| `.gitignore` | 忽略环境、状态缓存、前端依赖和构建产物。 |
+| `LICENSE` | Apache-2.0 许可证文本。 |
+
+### Python 后端
+
+| 文件 | 作用 |
+| --- | --- |
+| `lerobot_viewer/__init__.py` | Python 包入口标记。 |
+| `lerobot_viewer/__main__.py` | 解析命令行参数并启动 Uvicorn。 |
+| `lerobot_viewer/app.py` | 创建 FastAPI 服务、配置请求限制、提供目录、工程、预览和导出接口。 |
+| `lerobot_viewer/catalog.py` | 解析和分页读取服务器路径，管理 SQLite 数据集索引和异常。 |
+| `lerobot_viewer/formats.py` | 识别 v2.1 和 v3.0，解析元数据、分片、任务和字段，按 episode 读取 Parquet。 |
+| `lerobot_viewer/media.py` | 用 PyAV 解码相机视频，按展示时间匹配帧，读取内嵌图像并整理异常区间。 |
+| `lerobot_viewer/projects.py` | 保存剪辑工程和修订记录，检测静帧，执行裁剪、拆分、拼接、改值和撤销，判断接头是否可作为连续轨迹。 |
+| `lerobot_viewer/preview.py` | 创建 Rerun 录制窗口、生成接头预览图，加载配置中的姿态与 URDF。 |
+| `lerobot_viewer/export.py` | 执行后台导出、视频编码、格式写出、统计计算、输出回读及来源追踪。 |
+| `lerobot_viewer/readback.py` | 用对应版本的官方 LeRobotDataset 打开导出结果并核对首尾帧。 |
+| `lerobot_viewer/training.py` | 提供读取训练索引的 `ValidStartsDataset` 包装器。 |
+
+### React 前端
+
+| 文件 | 作用 |
+| --- | --- |
+| `src/main.tsx` | 挂载页面，管理当前数据集、episode 和工程。 |
+| `src/Catalog.tsx` | 路径定位和文件夹树，以及数据集与 episode 的搜索、分页和异常提示。 |
+| `src/DatasetOverview.tsx` | 数据集摘要、episode 列表及异常筛选。 |
+| `src/Editor.tsx` | 连接时间轴、Rerun 和右栏，管理播放状态、编辑命令、工程修订及导出进度。 |
+| `src/RerunPanel.tsx` | 初始化官方 Web Viewer、加载 RRD、发送定位和播放命令并接收回调。 |
+| `src/Timeline.tsx` | 绘制标尺、播放头、片段和数据轨，处理拖动、选区、裁剪、静帧标注和接头定位。 |
+| `src/Inspector.tsx` | 显示帧来源、相机对齐情况、字段原值与当前值，并提交逐帧修改。 |
+| `src/Dialogs.tsx` | 加入片段、删除静帧、异常详情、接头对照和导出对话框。 |
+| `src/api.ts` | 封装 HTTP 请求、编辑提交、预览和时间格式。 |
+| `src/types.ts` | 目录、帧、工程和导出任务的前端数据类型。 |
+| `src/style.css` | 工作台布局、目录、时间轴、编辑栏和对话框样式。 |
+
+## 常见问题
+
+| 现象 | 处理方式 |
+| --- | --- |
+| 浏览器提示网页资源尚未构建 | 在 `viewer/` 运行 `npm install` 和 `npm run build`。使用其他构建目录时，启动参数 `--web` 指向含 `index.html` 的目录。 |
+| 左侧目录里没有预期数据集 | 确认打开了包含该数据集的文件夹，且服务进程可以读取数据集的 `meta/info.json`，然后在网页刷新目录。 |
+| 导出报 `libx264` 或 `libx265` 缺失 | 在已激活的工作台环境里查看下方命令的结果。编码能力以 PyAV 能打开的编码器为准。 |
+| 官方回读报版本不符或无法导入 `lerobot` | 确认 `--reader-v21-python` 和 `--reader-v30-python` 指向各自独立环境的解释器。读回时使用目标格式对应的版本。 |
+| 端口 `8765` 被占用 | 生产启动可改用 `--port 8766`，浏览器地址同步改端口。使用 Vite 开发模式时，代理目标也需要改到同一端口。 |
+
+```bash
+conda activate lerobot-viewer
+python -c 'import av; print(av.__version__); print({name: name in av.codecs_available for name in ("libx264", "libx265")})'
+```
+
+本说明按当前源码编写。首次安装、服务启动、真实数据回放及两种格式的导出仍待在你的环境中验证。

@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: Apache-2.0
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AlertCircle, ChevronRight, Download, LoaderCircle } from "lucide-react";
+import { edit, errorText, isAbort, post, preview, projectPath, request, RequestError, startExport } from "./api";
+import { ExportDialog, InsertDialog, IssuesDialog, SeamDialog, StationaryDialog } from "./Dialogs";
+import { Inspector } from "./Inspector";
+import { RerunPanel } from "./RerunPanel";
+import type { RerunControls } from "./RerunPanel";
+import { Timeline } from "./Timeline";
+import type { Lane } from "./Timeline";
+import type {
+  Configuration, Dataset, Edit, EpisodeSummary, ExportJob, ExportOptions, Frame, FrameRange, Project, RecordingWindow,
+  Seam, StationaryScan, ViewMode,
+} from "./types";
+
+export interface InsertRequest { episode: EpisodeSummary; before?: string }
+
+interface Props {
+  config: Configuration;
+  dataset: Dataset;
+  episode: EpisodeSummary;
+  project: Project;
+  insertion: InsertRequest | null;
+  onInsert: (value: InsertRequest | null) => void;
+  onProject: (project: Project) => void;
+  onDataset: () => void;
+  onIssueFound: () => void;
+}
+
+type Display = { recording: RecordingWindow; frame: Frame };
+type Navigation = { project: Project; view: ViewMode; length: number };
+type EditFeedback = { onSaved?: (updated: Project) => void; onError?: (message: string) => void };
+
+function projectFrame(project: Project, previous: Frame | null, fallback: number): number {
+  let start = 0;
+  let sourceMatch: number | undefined;
+  for (const clip of project.document.clips) {
+    if (previous && clip.dataset === previous.source.dataset && clip.episode === previous.source.episode &&
+        clip.start <= previous.source.ordinal && previous.source.ordinal < clip.end) {
+      const next = start + previous.source.ordinal - clip.start;
+      if (clip.id === previous.clip) return next;
+      sourceMatch ??= next;
+    }
+    start += clip.end - clip.start;
+  }
+  return Math.max(0, Math.min(project.length - 1, sourceMatch ?? fallback));
+}
+
+export function Editor({ config, dataset, episode, project, insertion, onInsert, onProject, onDataset, onIssueFound }: Props) {
+  const [view, setView] = useState<ViewMode>("edited");
+  const [display, setDisplay] = useState<Display | null>(null);
+  const [cursor, setCursor] = useState(0);
+  const [playing, setPlaying] = useState(false);
+  const [seeking, setSeeking] = useState(false);
+  const [mutating, setMutating] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [selection, setSelection] = useState<FrameRange | null>(null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [issues, setIssues] = useState<EpisodeSummary | null>(null);
+  const [seam, setSeam] = useState<Seam | null>(null);
+  const [stationary, setStationary] = useState<StationaryScan | null>(null);
+  const [stationaryTarget, setStationaryTarget] = useState<FrameRange | null>(null);
+  const [detectingStationary, setDetectingStationary] = useState(false);
+  const [stationaryFailure, setStationaryFailure] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [jobs, setJobs] = useState<ExportJob[]>([]);
+
+  const viewer = useRef<RerunControls>(null);
+  const displayRef = useRef<Display | null>(null);
+  const target = useRef(0);
+  const seekSerial = useRef(0);
+  const changing = useRef(false);
+  const fetching = useRef(false);
+  const playingRef = useRef(false);
+  const inFlight = useRef<AbortController | null>(null);
+  const stationaryRequest = useRef<AbortController | null>(null);
+  const prefetching = useRef(new Map<number, AbortController>());
+  const cache = useRef(new Map<string, RecordingWindow>());
+  const mounted = useRef(true);
+  const previousMode = useRef<ViewMode>("edited");
+  const lastEditedFrame = useRef(0);
+  const issueNotifications = useRef(new Set<string>());
+  const length = view === "source" ? episode.length : project.length;
+  const activeStationary = view === "edited" && stationary?.revision === project.revision ? stationary : null;
+  const context = useRef<Navigation>({ project, view, length });
+  const issueCallback = useRef(onIssueFound);
+  issueCallback.current = onIssueFound;
+  context.current = { project, view, length };
+
+  function markPlaying(value: boolean) {
+    playingRef.current = value;
+    setPlaying(value);
+  }
+
+  function setActive(recording: RecordingWindow, ordinal: number) {
+    const item = recording.frames[ordinal - recording.start];
+    if (!item) return;
+    const next = { recording, frame: item };
+    displayRef.current = next;
+    target.current = ordinal;
+    setDisplay(next);
+    setCursor(ordinal);
+    if (recording.view === "edited") lastEditedFrame.current = ordinal;
+  }
+
+  function remember(recording: RecordingWindow) {
+    cache.current.set(recording.key, recording);
+    while (cache.current.size > 4) {
+      const oldest = cache.current.keys().next().value;
+      if (oldest === undefined) break;
+      cache.current.delete(oldest);
+    }
+  }
+
+  function warm(recording: RecordingWindow) {
+    if (recording.end >= recording.length || prefetching.current.has(recording.end)) return;
+    if ([...cache.current.values()].some((item) => item.revision === recording.revision && item.view === recording.view
+      && item.start === recording.end)) return;
+    const snapshot = context.current;
+    const controller = new AbortController();
+    const ordinal = recording.end;
+    prefetching.current.set(ordinal, controller);
+    void preview(snapshot.project, ordinal, snapshot.view, controller.signal).then((next) => {
+      if (!controller.signal.aborted && mounted.current) remember(next);
+    }).catch(() => {}).finally(() => {
+      if (prefetching.current.get(ordinal) === controller) prefetching.current.delete(ordinal);
+    });
+  }
+
+  async function seek(value: number, resume = false) {
+    const navigation = context.current;
+    if (!navigation.length) return;
+    const frame = Math.max(0, Math.min(navigation.length - 1, Math.round(value)));
+    if (!Number.isFinite(frame)) return;
+    target.current = frame;
+    const serial = ++seekSerial.current;
+    inFlight.current?.abort();
+    const controller = new AbortController();
+    inFlight.current = controller;
+    const current = () => mounted.current && serial === seekSerial.current
+      && context.current.project.id === navigation.project.id && context.current.project.revision === navigation.project.revision
+      && context.current.view === navigation.view;
+    fetching.current = true;
+    setSeeking(true);
+    setFailure("");
+    markPlaying(resume);
+    try {
+      const existing = [...cache.current.values()].find((item) => item.revision === navigation.project.revision
+        && item.view === navigation.view && item.start <= frame && frame < item.end);
+      const recording = existing ?? await preview(navigation.project, frame, navigation.view, controller.signal);
+      if (!current()) return;
+      remember(recording);
+      const shown = await viewer.current?.show(recording, frame, resume, current);
+      if (!shown || !current()) return;
+      setActive(recording, frame);
+      if (!issueNotifications.current.has(recording.key) &&
+          recording.frames.some((item) => Object.values(item.media).some((value) => value.status !== "ok"))) {
+        issueNotifications.current.add(recording.key);
+        issueCallback.current();
+      }
+      if (resume) warm(recording);
+    } catch (error) {
+      if (current() && !isAbort(error)) {
+        displayRef.current = null;
+        setDisplay(null);
+        setFailure(errorText(error));
+        markPlaying(false);
+        issueCallback.current();
+      }
+    } finally {
+      if (current()) {
+        fetching.current = false;
+        setSeeking(false);
+      }
+    }
+  }
+  const seekRef = useRef(seek);
+  seekRef.current = seek;
+
+  useEffect(() => () => {
+    mounted.current = false;
+    inFlight.current?.abort();
+    stationaryRequest.current?.abort();
+    prefetching.current.forEach((controller) => controller.abort());
+  }, []);
+
+  useEffect(() => {
+    ++seekSerial.current;
+    inFlight.current?.abort();
+    stationaryRequest.current?.abort();
+    stationaryRequest.current = null;
+    setDetectingStationary(false);
+    setStationaryFailure("");
+    setStationaryTarget(null);
+    prefetching.current.forEach((controller) => controller.abort());
+    prefetching.current.clear();
+    cache.current.clear();
+    setSelection(null);
+    markPlaying(false);
+    if (!length) {
+      viewer.current?.hide();
+      displayRef.current = null;
+      setDisplay(null);
+      setCursor(0);
+      target.current = 0;
+      fetching.current = false;
+      setSeeking(false);
+      return;
+    }
+    let frame = target.current;
+    if (previousMode.current !== view) {
+      const source = displayRef.current?.frame.source;
+      if (view === "edited") frame = lastEditedFrame.current;
+      else frame = source && source.dataset === episode.dataset && source.episode === episode.index ? source.ordinal : 0;
+      previousMode.current = view;
+    }
+    void seekRef.current(frame);
+  }, [project.id, project.revision, view, length, episode.dataset, episode.index]);
+
+  useEffect(() => {
+    if (insertion && view === "source") setView("edited");
+  }, [insertion, view]);
+
+  function onNativeFrame(ordinal: number, recording: RecordingWindow) {
+    const displayed = displayRef.current;
+    if (!displayed || fetching.current || changing.current || displayed.recording.key !== recording.key) return;
+    const frame = Math.round(ordinal);
+    if (frame < recording.start || frame >= recording.end) return;
+    if (frame !== displayed.frame.frame) setActive(recording, frame);
+    if (playingRef.current && frame >= recording.end - 1 && recording.end < recording.length) {
+      void seek(recording.end, true);
+    }
+  }
+
+  function onNativePlay(active: boolean, recording: RecordingWindow) {
+    const displayed = displayRef.current;
+    if (!displayed || fetching.current || changing.current || displayed.recording.key !== recording.key) return;
+    if (!active && playingRef.current && recording.end < recording.length &&
+        displayed.frame.frame >= recording.end - 1) {
+      void seek(recording.end, true);
+    } else {
+      markPlaying(active);
+      if (active) warm(recording);
+    }
+  }
+
+  function togglePlay() {
+    if (!length || changing.current) return;
+    const resume = !playingRef.current;
+    const frame = resume && target.current >= length - 1 ? 0 : target.current;
+    void seek(frame, resume);
+  }
+
+  function refreshConflictedProject(error: unknown) {
+    if (!(error instanceof RequestError) || error.status !== 409) return;
+    void request<Project>(projectPath(project.id)).then((updated) => {
+      if (mounted.current && updated.revision > context.current.project.revision) onProject(updated);
+    }).catch(() => {});
+  }
+
+  async function apply(operation: Edit, { onSaved, onError = setFailure }: EditFeedback = {}): Promise<boolean> {
+    if (changing.current || view !== "edited") return false;
+    changing.current = true;
+    setMutating(true);
+    setFailure("");
+    if (playingRef.current) void seek(target.current);
+    const previous = displayRef.current?.frame ?? null;
+    try {
+      const updated = await edit(project, operation);
+      if (!mounted.current) return false;
+      target.current = projectFrame(updated, previous, target.current);
+      if (selected && !updated.document.clips.some((clip) => clip.id === selected)) setSelected(null);
+      setSelection(null);
+      onSaved?.(updated);
+      onProject(updated);
+      return true;
+    } catch (error) {
+      if (mounted.current) {
+        onError(errorText(error));
+        refreshConflictedProject(error);
+      }
+      return false;
+    } finally {
+      changing.current = false;
+      if (mounted.current) setMutating(false);
+    }
+  }
+
+  async function detectStationary() {
+    if (view !== "edited" || project.length < 3 || changing.current || stationaryRequest.current) return;
+    const controller = new AbortController();
+    stationaryRequest.current = controller;
+    setDetectingStationary(true);
+    setStationary(null);
+    setStationaryFailure("");
+    try {
+      const result = await request<StationaryScan>(projectPath(project.id) + "/stationary-ranges?rev=" + project.revision,
+        { cache: "no-store", signal: controller.signal });
+      if (!controller.signal.aborted && context.current.project.revision === result.revision
+          && context.current.view === "edited") setStationary(result);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setStationaryFailure(errorText(error));
+        refreshConflictedProject(error);
+      }
+    } finally {
+      if (stationaryRequest.current === controller) {
+        stationaryRequest.current = null;
+        if (mounted.current) setDetectingStationary(false);
+      }
+    }
+  }
+
+  function finishStationaryRange(range: FrameRange, updated?: Project) {
+    const removed = updated ? project.length - updated.length : 0;
+    setStationary((current) => {
+      if (current?.revision !== project.revision) return current;
+      const ranges = current.ranges.filter((item) => item.start !== range.start).map((item) =>
+        removed > 0 && item.start >= range.end ? { start: item.start - removed, end: item.end - removed } : item);
+      return { revision: updated?.revision ?? current.revision, ranges };
+    });
+    setStationaryTarget(null);
+    setStationaryFailure("");
+  }
+
+  function removeStationary(range: FrameRange) {
+    setStationaryFailure("");
+    void apply({ kind: "delete", start: range.start + 1, end: range.end - 1 }, {
+      onSaved: (updated) => finishStationaryRange(range, updated), onError: setStationaryFailure,
+    });
+  }
+
+  useEffect(() => {
+    function keys(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat && event.key !== "ArrowLeft" && event.key !== "ArrowRight"
+          || document.querySelector("dialog[open]")) return;
+      const element = event.target as HTMLElement | null;
+      if (element?.closest("input, textarea, select, [contenteditable], .tree-scroll, .rerun-host")) return;
+      if (changing.current) return;
+      const shortcut = event.key.toLowerCase();
+      if (view === "edited" && (event.metaKey || event.ctrlKey) && shortcut === "z") {
+        event.preventDefault();
+        void apply({ kind: event.shiftKey ? "redo" : "undo" });
+        return;
+      }
+      if (!length) return;
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault(); void seek(target.current + (event.key === "ArrowLeft" ? -1 : 1));
+      } else if (event.code === "Space" && !element?.closest("button")) {
+        event.preventDefault(); togglePlay();
+      } else if (view === "edited") {
+        const frame = target.current;
+        if (shortcut === "x" && !event.metaKey && !event.ctrlKey) {
+          event.preventDefault(); void apply({ kind: "split", frame });
+        } else if (event.key === "Delete" || event.key === "Backspace") {
+          if (selection || selected) event.preventDefault();
+          if (selection) void apply({ kind: "delete", ...selection });
+          else if (selected) void apply({ kind: "remove", clip: selected });
+        } else if (shortcut === "i" || shortcut === "o") {
+          if (event.metaKey || event.ctrlKey) return;
+          event.preventDefault();
+          setSelection((range) => shortcut === "i"
+            ? { start: frame, end: Math.max(frame + 1, range?.end ?? frame + 1) }
+            : { start: Math.min(frame, range?.start ?? frame), end: frame + 1 });
+        }
+      }
+    }
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  });
+
+  const syncJobs = useCallback(async (signal?: AbortSignal) => {
+    const results = await request<ExportJob[]>(projectPath(project.id) + "/exports", { signal });
+    if (!signal?.aborted && mounted.current) setJobs(results);
+  }, [project.id]);
+
+  const hasJob = jobs.some((item) => item.state === "queued" || item.state === "running");
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer = 0;
+    const poll = async () => {
+      try { await syncJobs(controller.signal); }
+      catch (error) { if (!isAbort(error) && !controller.signal.aborted) setFailure(errorText(error)); }
+      if (hasJob && !controller.signal.aborted) timer = window.setTimeout(poll, 700);
+    };
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [syncJobs, hasJob]);
+
+  async function submitExport(options: ExportOptions) {
+    const job = await startExport(project, options);
+    if (mounted.current) setJobs((current) => [job, ...current.filter((entry) => entry.id !== job.id)]);
+  }
+
+  async function cancelJob(job: ExportJob) {
+    try {
+      await post("/exports/" + job.id + "/cancel");
+      await syncJobs();
+    } catch (error) { setFailure(errorText(error)); }
+  }
+
+  const recording = display?.recording;
+  const media = recording?.cameras ?? [...dataset.videoKeys, ...dataset.imageKeys];
+  const lanes: Lane[] = [];
+  if (media.length) lanes.push({ label: "相机 " + media.length, type: "video" });
+  if (!recording || recording.fields.some((entry) => entry.group !== "action")) lanes.push({ label: "状态 / 位姿", type: "state" });
+  if (!recording || recording.fields.some((entry) => entry.group === "action")) lanes.push({ label: "动作", type: "action" });
+
+  return <main className="editing-workspace">
+    <div className="editor-header">
+      <div className="editor-location"><button className="text-button" type="button" onClick={onDataset}>{dataset.label}</button>
+        <ChevronRight size={14} /><strong>Episode {String(episode.index).padStart(4, "0")}</strong><small className="version-tag">{dataset.version}</small></div>
+      <div className="editor-tools">
+        <div className="mode-switch" role="group" aria-label="预览模式">
+          <button type="button" className={view === "source" ? "active" : ""} onClick={() => setView("source")}>原始</button>
+          <button type="button" className={view === "edited" ? "active" : ""} onClick={() => setView("edited")}>剪辑预览</button>
+        </div>
+        <button className="button" type="button" onClick={() => { void seek(target.current); setExporting(true); }}
+          disabled={!project.length || mutating}><Download size={15} />{hasJob ? "导出任务" : "导出"}</button>
+      </div>
+    </div>
+    {failure && <div className="editor-error" role="alert"><AlertCircle size={16} /><span>{failure}</span>
+      <button type="button" className="text-button" onClick={() => void seek(target.current)}>重试定位</button>
+      <button type="button" className="text-button" onClick={() => setFailure("")}>关闭</button>
+    </div>}
+    <div className="editor-content">
+      <div className="stage">
+        <div className="viewer-stage">
+          <RerunPanel ref={viewer} onFrame={onNativeFrame} onPlay={onNativePlay} />
+          {seeking && <div className="stage-progress" role="status"><LoaderCircle size={14} className="spin" />正在定位</div>}
+          {!length && <div className="viewer-overlay"><span>时间轴为空</span></div>}
+        </div>
+        <Timeline project={project} fps={recording?.fps || dataset.fps || 30} length={length}
+          frame={cursor} playing={playing} view={view} selection={selection} selected={selected}
+          stationaryRanges={activeStationary?.ranges ?? null} detectingStationary={detectingStationary}
+          stationaryFailure={stationaryTarget ? "" : stationaryFailure} onDetectStationary={() => void detectStationary()}
+          lanes={lanes} busy={mutating} onSelectClip={setSelected} onSelectRange={setSelection}
+          onSeek={(frame) => void seek(frame)} onPlay={togglePlay} onEdit={(operation) => void apply(operation)}
+          onInsert={(source, before) => { void seek(target.current); setView("edited"); onInsert({ episode: source, before }); }}
+          onSeam={(item) => { void seek(target.current); setSeam(item); }}
+          onStationaryRange={(range) => { setStationaryFailure(""); void seek(range.start); setStationaryTarget(range); }} />
+      </div>
+      <Inspector frame={display?.frame ?? null} fields={recording?.fields ?? []} waiting={seeking}
+        readOnly={view === "source" || playing || seeking || mutating || recording?.revision !== project.revision}
+        onEdit={(operation) => void apply(operation)} onIssues={() => {
+          const source = display?.frame.source;
+          if (source) setIssues({ dataset: source.dataset, index: source.episode, length: 0, tasks: [], issues: [], decodeIssue: true });
+        }} />
+    </div>
+    <div className="editor-status"><span>{mutating ? "正在保存修订" : "工程已保存"} · 修订 {project.revision}</span>
+      <span>{project.seams.filter((item) => !item.approved).length} 处接头将在导出时拆段</span>
+      <button type="button" className="text-button" onClick={() => setIssues(episode)}>查看源数据异常</button>
+    </div>
+    {issues && <IssuesDialog episode={issues} close={() => setIssues(null)} />}
+    {stationaryTarget && activeStationary && <StationaryDialog range={stationaryTarget} busy={mutating} failure={stationaryFailure}
+      close={() => { if (!changing.current) { setStationaryTarget(null); setStationaryFailure(""); } }}
+      dismiss={() => finishStationaryRange(stationaryTarget)} confirm={() => removeStationary(stationaryTarget)} />}
+    {seam && <SeamDialog project={project} seam={seam} cameras={media} close={() => setSeam(null)} decide={async (yes) => {
+      const ok = await apply({ kind: "join", key: seam.key, approved: yes }); if (ok) setSeam(null); return ok;
+    }} />}
+    {insertion && <InsertDialog key={insertion.episode.dataset + ":" + insertion.episode.index}
+      episode={insertion.episode} close={() => onInsert(null)} submit={async (start, end) => {
+        if (view !== "edited") { setView("edited"); return false; }
+        const ok = await apply({ kind: "append", dataset: insertion.episode.dataset, episode: insertion.episode.index,
+          start, end, before: insertion.before });
+        if (ok) onInsert(null);
+        return ok;
+      }} />}
+    {exporting && <ExportDialog config={config} project={project} defaultVersion={dataset.version === "v3.0" ? "v3.0" : "v2.1"}
+      close={() => setExporting(false)} submit={submitExport} jobs={jobs} cancel={(job) => void cancelJob(job)} />}
+  </main>;
+}

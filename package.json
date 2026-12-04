@@ -1,0 +1,27 @@
+{
+  "name": "lerobot-viewer-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "engines": { "node": ">=20.19" },
+  "scripts": {
+    "predev": "node scripts/prepare-rerun.mjs",
+    "dev": "vite",
+    "prebuild": "node scripts/prepare-rerun.mjs",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@rerun-io/web-viewer": "0.44.0",
+    "lucide-react": "^0.468.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

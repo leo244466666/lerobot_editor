@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot-viewer-workbench"
+version = "0.1.0"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "av>=14",
+    "fastapi>=0.115,<1",
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "pillow>=10",
+    "pyarrow>=16",
+    "rerun-sdk==0.44.0",
+    "uvicorn>=0.30,<1",
+]
+
+[project.scripts]
+lerobot-viewer = "lerobot_viewer.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["lerobot_viewer*"]
