@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
 import time
+from dataclasses import dataclass
 from fractions import Fraction
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,15 +20,23 @@ import rerun.blueprint as rrb
 from PIL import Image, ImageOps
 
 from .export import VideoWriter
-from .formats import DatasetError, digest, image_keys, video_keys
+from .formats import DatasetError, Episode, digest, dimensions, image_keys, video_keys
 from .media import depth_feature, issue_runs, preview_bytes, preview_image, preview_jpeg, samples
 from .projects import Conflict, Editing, locate, runs, total
 
 TIMELINE = "edit_frame"
+JOINT_ANGLES = "/observation/joint_angles"
 
 
 def safe_entity(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", name) + "_" + digest(name)[:6]
+
+
+@dataclass(frozen=True)
+class JointCurve:
+    path: str
+    label: str
+    values: np.ndarray
 
 
 class Filmstrip:
@@ -80,30 +91,72 @@ class Previews:
         base = next(iter(loaded.values()))
         cameras = video_keys(base.source.info) + image_keys(base.source.info)
         compressed = "libx264" in av.codecs_available
-        # Field edits and seam decisions do not change the observation recording.
+        field_specs = self.editing.field_specs(base)
+        frames = []
+        for section in sections:
+            episode = loaded[section.clip["dataset"], section.clip["episode"]]
+            for ordinal in range(section.start, section.end):
+                frames.append(self.editing.frame(document, section, episode, ordinal, field_specs))
+        curves, joint_message = self._joint_curves(base, frames)
         layout = [(clip["dataset"], clip["episode"], clip["start"], clip["end"], clip["stamp"])
                   for clip in document["clips"]]
-        key = digest("observation-v1", project["id"], layout, compressed)
+        curve_signature = [(curve.path, curve.label, sha256(curve.values.tobytes()).hexdigest()) for curve in curves]
+        key = digest("observation-v2", project["id"], layout, compressed, curve_signature, joint_message)
         metadata, output, thumbnail = (self.cache / f"{key}.{ext}" for ext in ("json", "rrd", "jpg"))
         lock = self.locks[int(key[:4], 16) % len(self.locks)]
         with lock:
             cached = json.loads(metadata.read_text(encoding="utf-8")) if output.is_file() and metadata.is_file() else None
             if cached is None or (cached["filmstrip"] and not thumbnail.is_file()):
                 with self.slots:
-                    cached = self._render(project["id"], key, length, sections, loaded, cameras, base.source.fps, compressed)
+                    cached = self._render(project["id"], key, length, sections, loaded, cameras, base.source.fps,
+                                          compressed, curves, joint_message)
                 self._evict()
 
-        field_specs = self.editing.field_specs(base)
-        frames = []
-        for section in sections:
-            episode = loaded[section.clip["dataset"], section.clip["episode"]]
-            for ordinal in range(section.start, section.end):
-                item = self.editing.frame(document, section, episode, ordinal, field_specs)
-                item["media"] = cached["media"][item["frame"]]
-                frames.append(item)
+        for frame in frames:
+            frame["media"] = cached["media"][frame["frame"]]
         return {"key": key, "url": f"/api/recordings/{key}.rrd", "timeline": TIMELINE, "view": view,
                 "revision": revision, "length": length, "fps": base.source.fps, "fields": field_specs,
                 "cameras": cameras, "frames": frames, "filmstrip": cached["filmstrip"], "hasIssues": cached["hasIssues"]}
+
+    def _joint_curves(self, episode: Episode, frames: list[dict]) -> tuple[list[JointCurve], str]:
+        try:
+            columns = self.editing.joint_columns(episode)
+        except DatasetError as exc:
+            return [], str(exc)
+
+        profile = self.editing.profile(episode.source)
+        aliases = {(mapping.get("field", "observation.state"), mapping["index"]): name
+                   for name, mapping in (profile.get("joints") or {}).items()}
+        curves = []
+        for field, indices in columns:
+            rows = [frame["fields"].get(field, {}).get("value") for frame in frames]
+            feature = episode.source.info["features"].get(field, {})
+            shape = feature.get("shape")
+            first = next((row for row in rows if row is not None), [])
+            count = math.prod(shape) if shape else np.asarray(first, dtype=object).size
+            axes = np.asarray([i for i in (range(count) if indices is None else indices) if i < count], dtype=np.int64)
+            if not axes.size:
+                continue
+            values = np.full((axes.size, len(frames)), np.nan)
+            for frame, row in enumerate(rows):
+                if row is None:
+                    continue
+                try:
+                    sample = np.asarray(row, dtype=np.float64).reshape(-1)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                present = axes < sample.size
+                values[present, frame] = sample[axes[present]]
+            labels = dimensions(feature, count, profile.get("fields", {}).get(field, {}))
+            for index, series in zip(axes.tolist(), values, strict=True):
+                if np.isfinite(series).any():
+                    dimension = labels[index]
+                    name = aliases.get((field, index), dimension["name"])
+                    if name == str(index):
+                        name = f"{field.removeprefix('observation.')}[{index}]"
+                    label = f"{name} ({dimension['unit']})" if dimension["unit"] else name
+                    curves.append(JointCurve(f"{JOINT_ANGLES}/{safe_entity(field)}/{index}", label, series))
+        return curves, "" if curves else "此时间轴没有可绘制的关节角数值"
 
     def _evict(self) -> None:
         files = []
@@ -118,16 +171,28 @@ class Previews:
                 path.with_suffix(".json").unlink(missing_ok=True)
                 path.with_suffix(".jpg").unlink(missing_ok=True)
 
-    def _render(self, project_id, key, length, sections, loaded, cameras, fps, compressed) -> dict:
+    def _render(self, project_id, key, length, sections, loaded, cameras, fps, compressed, curves, joint_message) -> dict:
         camera_paths = {name: "/observation/" + safe_entity(name) for name in cameras}
-        if cameras:
-            views = [rrb.Spatial2DView(origin=path, contents=[path], name=name.removeprefix("observation.images."))
-                     for name, path in camera_paths.items()]
-            observation = rrb.Grid(*views, grid_columns=min(2, len(views)), name="Observation")
+        camera_views = [rrb.Spatial2DView(origin=path, contents=[path], name=name.removeprefix("observation.images."))
+                        for name, path in camera_paths.items()]
+        empty_cameras = [f"/observation/empty_camera/{slot}" for slot in range(len(camera_views), 3)]
+        if len(camera_views) > 3:
+            camera_tiles = [*camera_views[:2], rrb.Tabs(*camera_views[2:], name="相机")]
         else:
-            observation = rrb.TextLogView(origin="/observation", name="Observation")
+            camera_tiles = [*camera_views, *(rrb.TextLogView(origin=path, name=f"相机 {slot}")
+                                             for slot, path in enumerate(empty_cameras, start=len(camera_views) + 1))]
+        if curves:
+            joint_view = rrb.TimeSeriesView(
+                origin=JOINT_ANGLES, name="关节角曲线", plot_legend=rrb.PlotLegend(visible=True),
+                time_ranges=[rrb.VisibleTimeRange(
+                    TIMELINE, start=rrb.TimeRangeBoundary.infinite(), end=rrb.TimeRangeBoundary.infinite(),
+                )],
+            )
+        else:
+            joint_view = rrb.TextLogView(origin=JOINT_ANGLES, name="关节角曲线")
         blueprint = rrb.Blueprint(
-            observation, rrb.TopPanel(state="hidden"), rrb.BlueprintPanel(state="hidden"),
+            rrb.Grid(*camera_tiles, joint_view, grid_columns=2, name="Observation"),
+            rrb.TopPanel(state="hidden"), rrb.BlueprintPanel(state="hidden"),
             rrb.SelectionPanel(state="hidden"),
             rrb.TimePanel(state="hidden", timeline=TIMELINE, fps=fps, play_state="paused", loop_mode="off"),
         )
@@ -142,9 +207,11 @@ class Previews:
             rrd = temp / "observation.rrd"
             with rr.RecordingStream(f"LeRobot Viewer/{project_id}", recording_id=key) as rec:
                 rec.save(rrd, default_blueprint=blueprint)
-                if not cameras:
-                    rec.set_time(TIMELINE, sequence=0)
-                    rec.log("/observation", rr.TextLog("此示教没有 Observation 相机"))
+                rec.set_time(TIMELINE, sequence=0)
+                for path in empty_cameras:
+                    rec.log(path, rr.TextLog("此示教没有对应相机"))
+                if joint_message:
+                    rec.log(JOINT_ANGLES, rr.TextLog(joint_message))
                 for name in cameras:
                     movie = VideoWriter(temp / "camera.mp4", rate, False) if compressed else None
                     camera_issues = self._camera(rec, name, camera_paths[name], sections, loaded, alignments, movie, strip)
@@ -155,6 +222,14 @@ class Previews:
                         strip = None
                 # Preserve every output frame on the sequence, including missing media.
                 sequence = np.arange(length, dtype=np.int64)
+                for curve in curves:
+                    rec.log(curve.path, rr.SeriesLines(names=curve.label), static=True)
+                    finite = np.isfinite(curve.values)
+                    rec.send_columns(curve.path, [rr.TimeColumn(TIMELINE, sequence=sequence[finite])],
+                                     rr.Scalars.columns(scalars=curve.values[finite]))
+                    for gap in np.flatnonzero(finite[:-1] & ~finite[1:]) + 1:
+                        rec.set_time(TIMELINE, sequence=int(gap))
+                        rec.log(curve.path, rr.Clear(recursive=False))
                 rec.send_columns("/output_frames", [rr.TimeColumn(TIMELINE, sequence=sequence)],
                                  rr.Scalars.columns(scalars=sequence))
                 rec.flush()

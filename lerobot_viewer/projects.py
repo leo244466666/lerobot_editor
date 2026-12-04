@@ -176,7 +176,7 @@ class Editing:
                     raise
         return result
 
-    def _joint_columns(self, episode: Episode) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
+    def joint_columns(self, episode: Episode) -> tuple[tuple[str, tuple[int, ...] | None], ...]:
         profile = self.profile(episode.source)
         numeric = set()
         for field in episode.table.schema:
@@ -222,7 +222,7 @@ class Editing:
         has_values = False
         for run in runs(document, 0, length):
             episode = loaded[run.clip["dataset"], run.clip["episode"]]
-            joints = self._joint_columns(episode)
+            joints = self.joint_columns(episode)
             columns = [(name, episode.table[name], indices) for name, indices in joints]
             for ordinal in range(run.start, run.end):
                 frame = run.output + ordinal - run.start
