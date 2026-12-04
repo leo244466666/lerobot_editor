@@ -2,84 +2,55 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import threading
 import time
-from functools import lru_cache
+from fractions import Fraction
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import av
 import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
-from rerun.urdf import UrdfTree
+from PIL import Image, ImageOps
 
-from .formats import DatasetError, Episode, digest, image_keys, video_keys
-from .media import depth_feature, issue_runs, preview_bytes, samples
+from .export import VideoWriter
+from .formats import DatasetError, digest, image_keys, video_keys
+from .media import depth_feature, issue_runs, preview_bytes, preview_image, preview_jpeg, samples
 from .projects import Conflict, Editing, locate, runs, total
 
 TIMELINE = "edit_frame"
-WINDOW_SIZE = 120
 
 
 def safe_entity(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]", "_", name) + "_" + digest(name)[:6]
 
 
-def vector(value) -> np.ndarray | None:
-    try:
-        array = np.asarray(value, dtype=np.float64).reshape(-1)
-    except (TypeError, ValueError):
-        return None
-    if not array.size or not np.isfinite(array).all():
-        return None
-    return array
+class Filmstrip:
+    cell_width = 112
+    cell_height = 64
 
+    def __init__(self, length: int):
+        self.step = max(1, (length + 159) // 160)
+        self.count = (length + self.step - 1) // self.step
+        self.columns = min(10, self.count)
+        self.rows = (self.count + self.columns - 1) // self.columns
+        self.image = Image.new("RGB", (self.columns * self.cell_width, self.rows * self.cell_height), "#18212c")
+        self.filled: set[int] = set()
 
-@lru_cache(maxsize=4)
-def robot_model(path: str) -> UrdfTree:
-    return UrdfTree.from_file_path(Path(path).expanduser(), entity_path_prefix="/world/robot")
+    def add(self, frame: int, image: Image.Image) -> None:
+        cell = frame // self.step
+        if cell not in self.filled:
+            thumbnail = ImageOps.pad(image, (self.cell_width, self.cell_height), color="#18212c")
+            self.image.paste(thumbnail, (cell % self.columns * self.cell_width, cell // self.columns * self.cell_height))
+            self.filled.add(cell)
 
-
-def log_robot(rec: rr.RecordingStream, frame: dict, profile: dict, model: UrdfTree | None) -> None:
-    def field(name: str) -> np.ndarray | None:
-        return vector(frame["fields"].get(name, {}).get("value"))
-
-    for label, pose in profile.get("poses", {}).items():
-        values = field(pose["field"])
-        position_indices = pose.get("xyz", [0, 1, 2])
-        rotation_indices = pose.get("xyzw", [])
-        if values is None or any(not 0 <= i < len(values) for i in [*position_indices, *rotation_indices]):
-            continue
-        position = values[position_indices] * pose.get("scale_to_meters", 1.0)
-        if len(position) != 3:
-            continue
-        path = "/world/poses/" + safe_entity(label)
-        if len(rotation_indices) == 4:
-            quaternion = values[rotation_indices]
-            norm = np.linalg.norm(quaternion)
-            if norm > 0:
-                rec.log(path, rr.Transform3D(translation=position, quaternion=rr.Quaternion(xyzw=quaternion / norm)))
-                continue
-        rec.log(path, rr.Transform3D(translation=position))
-
-    if model is None:
-        return
-    positions: dict[str, float] = {}
-    for name, mapping in profile.get("joints", {}).items():
-        values = field(mapping.get("field", "observation.state"))
-        index = mapping["index"]
-        if values is not None and 0 <= index < len(values):
-            positions[name] = float(values[index]) * mapping.get("scale", 1.0) + mapping.get("offset", 0.0)
-    for joint in model.joints():
-        value = positions.get(joint.name)
-        mimic = joint.mimic
-        if mimic is not None and mimic.joint in positions:
-            value = positions[mimic.joint] * mimic.multiplier + mimic.offset
-        if value is not None and math.isfinite(value):
-            # The URDF loader puts static geometry under /world/robot and logs a frame graph.
-            rec.log("/world/joints/" + safe_entity(joint.name), joint.compute_transform(value, clamp=False))
+    def descriptor(self, key: str, channel: str) -> dict:
+        return {"url": f"/api/recordings/{key}.jpg", "channel": channel, "step": self.step,
+                "count": self.count, "columns": self.columns, "rows": self.rows,
+                "cellWidth": self.cell_width, "cellHeight": self.cell_height}
 
 
 class Previews:
@@ -87,7 +58,6 @@ class Previews:
         self.editing = editing
         self.cache = cache
         cache.mkdir(parents=True, exist_ok=True)
-        # Bound concurrent transcoding independently of the HTTP thread pool.
         self.slots = threading.Semaphore(2)
         self.locks = [threading.Lock() for _ in range(32)]
 
@@ -98,29 +68,42 @@ class Previews:
         clip["id"] = digest(project["id"], "source")
         return {"clips": [clip], "patches": {}, "approvals": {}}
 
-    def window(self, project: dict, revision: int, view: str, frame: int) -> dict:
+    def recording(self, project: dict, revision: int, view: str) -> dict:
         if project["revision"] != revision:
             raise Conflict("工程版本已变化")
         document = self.document(project, view)
         length = total(document)
-        if not 0 <= frame < length:
-            raise DatasetError("帧号超出可播放范围")
-        start = frame // WINDOW_SIZE * WINDOW_SIZE
-        end = min(length, start + WINDOW_SIZE)
-        sections = list(runs(document, start, end))
-        loaded = self.editing.episodes([section.clip for section in sections])
-        profile = self.editing.profile(next(iter(loaded.values())).source)
-        key = digest(project["id"], revision, view, start, length, document, profile)
-        metadata = self.cache / f"{key}.json"
-        path = self.cache / f"{key}.rrd"
+        if not length:
+            raise DatasetError("时间轴为空")
+        sections = list(runs(document, 0, length))
+        loaded = self.editing.episodes(document["clips"])
+        base = next(iter(loaded.values()))
+        cameras = video_keys(base.source.info) + image_keys(base.source.info)
+        compressed = "libx264" in av.codecs_available
+        # Field edits and seam decisions do not change the observation recording.
+        layout = [(clip["dataset"], clip["episode"], clip["start"], clip["end"], clip["stamp"])
+                  for clip in document["clips"]]
+        key = digest("observation-v1", project["id"], layout, compressed)
+        metadata, output, thumbnail = (self.cache / f"{key}.{ext}" for ext in ("json", "rrd", "jpg"))
         lock = self.locks[int(key[:4], 16) % len(self.locks)]
         with lock:
-            if metadata.is_file() and path.is_file():
-                return json.loads(metadata.read_text(encoding="utf-8"))
-            with self.slots:
-                result = self._create(project, document, view, revision, key, start, end, length, sections, loaded)
-            self._evict()
-            return result
+            cached = json.loads(metadata.read_text(encoding="utf-8")) if output.is_file() and metadata.is_file() else None
+            if cached is None or (cached["filmstrip"] and not thumbnail.is_file()):
+                with self.slots:
+                    cached = self._render(project["id"], key, length, sections, loaded, cameras, base.source.fps, compressed)
+                self._evict()
+
+        field_specs = self.editing.field_specs(base)
+        frames = []
+        for section in sections:
+            episode = loaded[section.clip["dataset"], section.clip["episode"]]
+            for ordinal in range(section.start, section.end):
+                item = self.editing.frame(document, section, episode, ordinal, field_specs)
+                item["media"] = cached["media"][item["frame"]]
+                frames.append(item)
+        return {"key": key, "url": f"/api/recordings/{key}.rrd", "timeline": TIMELINE, "view": view,
+                "revision": revision, "length": length, "fps": base.source.fps, "fields": field_specs,
+                "cameras": cameras, "frames": frames, "filmstrip": cached["filmstrip"], "hasIssues": cached["hasIssues"]}
 
     def _evict(self) -> None:
         files = []
@@ -129,125 +112,120 @@ class Previews:
                 files.append((path.stat().st_mtime, path))
             except FileNotFoundError:
                 continue
-        for modified, path in sorted(files)[:-64]:
+        for modified, path in sorted(files)[:-16]:
             if modified < time.time() - 600:
                 path.unlink(missing_ok=True)
                 path.with_suffix(".json").unlink(missing_ok=True)
+                path.with_suffix(".jpg").unlink(missing_ok=True)
 
-    def _create(self, project, document, view, revision, key, start, end, length, sections, loaded) -> dict:
-        base: Episode = next(iter(loaded.values()))
-        field_specs = self.editing.field_specs(base)
-        cameras = [*video_keys(base.source.info), *image_keys(base.source.info)]
-        camera_paths = {name: "/cameras/" + safe_entity(name) for name in cameras}
-        field_paths = {item["name"]: "/signals/" + safe_entity(item["name"]) for item in field_specs}
-        profile = self.editing.profile(base.source)
-        poses = profile.get("poses", {})
-        model = robot_model(profile["urdf"]) if profile.get("urdf") else None
-        panels = []
+    def _render(self, project_id, key, length, sections, loaded, cameras, fps, compressed) -> dict:
+        camera_paths = {name: "/observation/" + safe_entity(name) for name in cameras}
         if cameras:
-            panels.append(rrb.Grid(*(rrb.Spatial2DView(origin=camera_paths[name], name=name) for name in cameras),
-                                   grid_columns=min(2, len(cameras)), name="Cameras"))
-        if poses or model is not None:
-            panels.append(rrb.Spatial3DView(origin="/world", name="Robot"))
-        panels.append(rrb.TimeSeriesView(origin="/signals", name="Signals"))
+            views = [rrb.Spatial2DView(origin=path, contents=[path], name=name.removeprefix("observation.images."))
+                     for name, path in camera_paths.items()]
+            observation = rrb.Grid(*views, grid_columns=min(2, len(views)), name="Observation")
+        else:
+            observation = rrb.TextLogView(origin="/observation", name="Observation")
         blueprint = rrb.Blueprint(
-            rrb.Vertical(*panels),
-            rrb.TimePanel(timeline=TIMELINE, fps=base.source.fps, play_state="paused"),
+            observation, rrb.TopPanel(state="hidden"), rrb.BlueprintPanel(state="hidden"),
+            rrb.SelectionPanel(state="hidden"),
+            rrb.TimePanel(state="hidden", timeline=TIMELINE, fps=fps, play_state="paused", loop_mode="off"),
         )
 
-        frames: list[dict] = []
-        output = self.cache / f"{key}.rrd"
-        temp = self.cache / f"{key}.working.rrd"
-        temp_json = self.cache / f"{key}.working.json"
-        try:
-            with rr.RecordingStream(f"LeRobot Viewer/{project['id']}", recording_id=key) as rec:
-                rec.save(temp, default_blueprint=blueprint)
-                if model is not None:
-                    model.log_to_recording(rec)
-                for label in poses:
-                    path = "/world/poses/" + safe_entity(label)
-                    rec.log(path + "/origin", rr.Points3D([[0, 0, 0]], radii=0.012), static=True)
-                for item in field_specs:
-                    names = [d["name"] for d in item["dimensions"]]
-                    if names:
-                        rec.log(field_paths[item["name"]], rr.SeriesLines(names=names), static=True)
-                for section in sections:
-                    episode = loaded[section.clip["dataset"], section.clip["episode"]]
-                    offset = len(frames)
-                    for ordinal in range(section.start, section.end):
-                        item = self.editing.frame(document, section, episode, ordinal, field_specs)
-                        frames.append(item)
-                        rec.set_time(TIMELINE, sequence=item["frame"])
-                        rec.log("/source", rr.TextLog(
-                            f"{item['source']['label']} · episode {episode.spec.index} · frame {episode.frames[ordinal]}"
-                        ))
-                        for name, element in item["fields"].items():
-                            value = vector(element["value"]) if element["value"] is not None else None
-                            if value is not None and len(value) <= 2048:
-                                rec.log(field_paths[name], rr.Scalars(value))
-                        log_robot(rec, item, profile, model)
-                    for name in cameras:
-                        ref = episode.spec.videos.get(name)
-                        file = ref.file if ref else None
-                        errors = []
-                        deep = depth_feature(episode.source.info["features"][name])
-                        for match in samples(episode, name, section.start, section.end):
-                            index = offset + match.ordinal - section.start
-                            item = frames[index]
-                            rec.set_time(TIMELINE, sequence=item["frame"])
-                            if match.image is not None:
-                                try:
-                                    contents = preview_bytes(match, deep)
-                                except (ValueError, OSError, RuntimeError) as exc:
-                                    match.kind, match.message = "display", str(exc)
-                                else:
-                                    rec.log(camera_paths[name], rr.EncodedImage(contents=contents, media_type="image/jpeg"))
-                            if match.kind:
-                                rec.log(camera_paths[name], rr.Clear(recursive=False))
-                                errors.append(match)
-                            item["media"][name] = {
-                                "file": file, "time": match.time, "pts": str(match.pts) if match.pts is not None else None,
-                                "timeBase": str(match.time_base) if match.time_base is not None else None,
-                                "status": match.kind or "ok", "message": match.message,
-                                "deltaMs": 1000 * (match.time - float(episode.times[match.ordinal]) - ref.start)
-                                if match.time is not None and ref is not None else None,
-                            }
-                        if errors:
-                            self.editing.catalog.record_issues(episode.source.id, episode.spec.index, episode.stamp,
-                                                               issue_runs(errors, name, file))
-                self._trajectories(rec, frames, poses, start)
+        alignments: list[dict] = [{} for _ in range(length)]
+        strip = Filmstrip(length) if cameras else None
+        filmstrip = None
+        has_issues = False
+        rate = Fraction(str(fps)).limit_denominator(1_000_000)
+        with TemporaryDirectory(dir=self.cache, prefix=f"{key}-") as directory:
+            temp = Path(directory)
+            rrd = temp / "observation.rrd"
+            with rr.RecordingStream(f"LeRobot Viewer/{project_id}", recording_id=key) as rec:
+                rec.save(rrd, default_blueprint=blueprint)
+                if not cameras:
+                    rec.set_time(TIMELINE, sequence=0)
+                    rec.log("/observation", rr.TextLog("此示教没有 Observation 相机"))
+                for name in cameras:
+                    movie = VideoWriter(temp / "camera.mp4", rate, False) if compressed else None
+                    camera_issues = self._camera(rec, name, camera_paths[name], sections, loaded, alignments, movie, strip)
+                    has_issues = has_issues or camera_issues
+                    if strip is not None and strip.filled:
+                        strip.image.save(temp / "filmstrip.jpg", "JPEG", quality=82)
+                        filmstrip = strip.descriptor(key, name)
+                        strip = None
+                # Preserve every output frame on the sequence, including missing media.
+                sequence = np.arange(length, dtype=np.int64)
+                rec.send_columns("/output_frames", [rr.TimeColumn(TIMELINE, sequence=sequence)],
+                                 rr.Scalars.columns(scalars=sequence))
                 rec.flush()
                 rec.disconnect()
-            result = {"key": key, "url": f"/api/recordings/{key}.rrd", "timeline": TIMELINE, "view": view,
-                      "revision": revision, "start": start, "end": end, "length": length, "fps": base.source.fps,
-                      "fields": field_specs, "cameras": cameras, "frames": frames}
-            temp_json.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-            os.replace(temp, output)
-            os.replace(temp_json, output.with_suffix(".json"))
+            result = {"media": alignments, "filmstrip": filmstrip, "hasIssues": has_issues}
+            manifest = temp / "manifest.json"
+            manifest.write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            os.replace(rrd, self.cache / f"{key}.rrd")
+            if filmstrip:
+                os.replace(temp / "filmstrip.jpg", self.cache / f"{key}.jpg")
+            os.replace(manifest, self.cache / f"{key}.json")
             return result
-        finally:
-            temp.unlink(missing_ok=True)
-            temp_json.unlink(missing_ok=True)
 
-    @staticmethod
-    def _trajectories(rec, frames: list[dict], poses: dict, start: int) -> None:
-        rec.set_time(TIMELINE, sequence=start)
-        for label, pose in poses.items():
-            segments: list[list[list[float]]] = []
-            last_clip = None
-            for frame in frames:
-                sample = vector(frame["fields"].get(pose["field"], {}).get("value"))
-                ids = pose.get("xyz", [0, 1, 2])
-                if sample is None or len(ids) != 3 or any(not 0 <= index < len(sample) for index in ids):
-                    last_clip = None
-                    continue
-                if frame["clip"] != last_clip:
-                    last_clip = frame["clip"]
-                    segments.append([])
-                segments[-1].append((sample[ids] * pose.get("scale_to_meters", 1.0)).tolist())
-            segments = [line for line in segments if len(line) > 1]
-            if segments:
-                rec.log("/world/trajectories/" + safe_entity(label), rr.LineStrips3D(segments))
+    def _camera(self, rec, name, path, sections, loaded, alignments, movie, strip) -> bool:
+        visible_frames = []
+        size = None
+        has_issues = False
+        try:
+            for section in sections:
+                episode = loaded[section.clip["dataset"], section.clip["episode"]]
+                ref = episode.spec.videos.get(name)
+                file = ref.file if ref else None
+                errors = []
+                depth = depth_feature(episode.source.info["features"][name])
+                for match in samples(episode, name, section.start, section.end):
+                    frame = section.output + match.ordinal - section.start
+                    image = None
+                    if match.image is not None:
+                        try:
+                            image = preview_image(match, depth)
+                        except (av.error.FFmpegError, ValueError, OSError, RuntimeError) as exc:
+                            match.kind, match.message = "display", str(exc)
+                    if image is not None:
+                        if strip is not None:
+                            strip.add(frame, image)
+                        if movie is not None:
+                            if size is None:
+                                size = (max(2, image.width - image.width % 2), max(2, image.height - image.height % 2))
+                            movie.add(av.VideoFrame.from_image(ImageOps.pad(image, size)), first=not visible_frames)
+                            visible_frames.append(frame)
+                        else:
+                            rec.set_time(TIMELINE, sequence=frame)
+                            rec.log(path, rr.EncodedImage(contents=preview_jpeg(image), media_type="image/jpeg"))
+                    if match.kind:
+                        rec.set_time(TIMELINE, sequence=frame)
+                        rec.log(path, rr.Clear(recursive=False))
+                        errors.append(match)
+                    alignments[frame][name] = {
+                        "file": file, "time": match.time, "pts": str(match.pts) if match.pts is not None else None,
+                        "timeBase": str(match.time_base) if match.time_base is not None else None,
+                        "status": match.kind or "ok", "message": match.message,
+                        "deltaMs": 1000 * (match.time - float(episode.times[match.ordinal]) - ref.start)
+                        if match.time is not None and ref is not None else None,
+                    }
+                if errors:
+                    has_issues = True
+                    self.editing.catalog.record_issues(episode.source.id, episode.spec.index, episode.stamp,
+                                                       issue_runs(errors, name, file))
+        finally:
+            if movie is not None:
+                movie.close()
+        if movie is not None and visible_frames:
+            asset = rr.AssetVideo(path=movie.path)
+            timestamps = asset.read_frame_timestamps_nanos()
+            if len(timestamps) != len(visible_frames):
+                raise DatasetError(f"Observation 相机 {name} 的预览帧无法对齐")
+            rec.log(path, asset, static=True)
+            rec.send_columns(path, [rr.TimeColumn(TIMELINE, sequence=visible_frames)],
+                             rr.VideoFrameReference.columns_nanos(timestamps))
+            movie.path.unlink()
+        return has_issues
 
     def still(self, project: dict, revision: int, frame: int, channel: str) -> bytes:
         if project["revision"] != revision:

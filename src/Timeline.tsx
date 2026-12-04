@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, useState } from "react";
-import type { DragEvent, PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { CSSProperties, DragEvent, PointerEvent } from "react";
 import {
-  Flag, Link2, LoaderCircle, Pause, Play, Redo2, ScanLine, Scissors, SkipBack, SkipForward, Trash2, Undo2, ZoomIn, ZoomOut,
+  Flag, Link2, LoaderCircle, Maximize2, Pause, Play, Redo2, ScanLine, Scissors, Settings, SkipBack, SkipForward,
+  Trash2, Undo2, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { timecode } from "./api";
 import { EPISODE_MIME } from "./Catalog";
-import type { Clip, Edit, EpisodeSummary, FrameRange, Project, Seam, ViewMode } from "./types";
+import type { Clip, Edit, EpisodeSummary, Filmstrip, FrameRange, Project, Seam, ViewMode } from "./types";
 
 const CLIP_MIME = "application/x-lerobot-clip";
 export type Lane = { label: string; type: "video" | "state" | "action" };
@@ -20,6 +21,7 @@ interface Props {
   view: ViewMode;
   busy: boolean;
   lanes: Lane[];
+  filmstrip: Filmstrip | null;
   selection: FrameRange | null;
   selected: string | null;
   stationaryRanges: FrameRange[] | null;
@@ -33,6 +35,7 @@ interface Props {
   onInsert: (episode: EpisodeSummary, before?: string) => void;
   onSeam: (seam: Seam) => void;
   onDetectStationary: () => void;
+  onStationarySettings: () => void;
   onStationaryRange: (range: FrameRange) => void;
 }
 
@@ -42,8 +45,8 @@ type Gesture =
   | { kind: "trim"; clip: Clip; offset: number; edge: "start" | "end"; x: number; delta: number };
 
 export function Timeline(props: Props) {
-  const { project, length, frame, fps, playing, view, busy, selection, selected, lanes } = props;
-  const [zoom, setZoom] = useState(1);
+  const { project, length, frame, fps, playing, view, busy, selection, selected, lanes, filmstrip } = props;
+  const [zoom, setZoom] = useState(0);
   const [viewport, setViewport] = useState(750);
   const [scroll, setScroll] = useState(0);
   const [gesture, setGesture] = useState<Gesture | null>(null);
@@ -51,9 +54,11 @@ export function Timeline(props: Props) {
   const surface = useRef<HTMLDivElement>(null);
   const scrollBox = useRef<HTMLDivElement>(null);
   const gestureRef = useRef<Gesture | null>(null);
+  const zoomAnchor = useRef<{ frame: number; x: number } | null>(null);
   const editable = view === "edited" && !busy;
   const stationaryRanges = view === "edited" ? props.stationaryRanges : null;
-  const width = Math.max(viewport, Math.min(5_000_000, Math.max(1, length) * 4 * zoom));
+  const maximumWidth = Math.max(viewport, Math.min(5_000_000, Math.max(viewport * 2, length * 32)));
+  const width = viewport * Math.pow(maximumWidth / viewport, zoom / 100);
   const scale = width / Math.max(1, length);
   const clips: PositionedClip[] = [];
   let offset = 0;
@@ -65,10 +70,30 @@ export function Timeline(props: Props) {
 
   useEffect(() => {
     if (!scrollBox.current) return;
-    const observer = new ResizeObserver(([entry]) => setViewport(entry.contentRect.width));
+    const observer = new ResizeObserver(([entry]) => setViewport(Math.max(1, entry.contentRect.width)));
     observer.observe(scrollBox.current);
     return () => observer.disconnect();
   }, []);
+
+  useLayoutEffect(() => {
+    if (!scrollBox.current) return;
+    const anchor = zoomAnchor.current;
+    if (anchor) {
+      scrollBox.current.scrollLeft = anchor.frame * scale - anchor.x;
+      zoomAnchor.current = null;
+    }
+    setScroll(scrollBox.current.scrollLeft);
+  }, [scale, zoom]);
+
+  function changeZoom(nextLevel: number) {
+    const next = Math.max(0, Math.min(100, nextLevel));
+    if (next === zoom || gestureRef.current || !length) return;
+    const left = scrollBox.current?.scrollLeft ?? scroll;
+    const playheadX = frame * scale - left;
+    const x = playheadX >= 0 && playheadX <= viewport ? playheadX : viewport / 2;
+    zoomAnchor.current = next === 0 ? { frame: 0, x: 0 } : { frame: (left + x) / scale, x };
+    setZoom(next);
+  }
 
   useEffect(() => {
     if (!playing || !scrollBox.current) return;
@@ -172,6 +197,25 @@ export function Timeline(props: Props) {
     && clip.offset * scale < scroll + viewport + 80);
   const visibleStationary = stationaryRanges?.filter((range) => range.end * scale >= scroll - 80
     && range.start * scale < scroll + viewport + 80);
+  const tiles: { frame: number; style: CSSProperties }[] = [];
+  if (filmstrip) {
+    const tileHeight = 32;
+    const tileFrames = Math.max(1, Math.ceil(88 / scale));
+    const first = Math.max(0, Math.floor((scroll - 88) / scale / tileFrames) * tileFrames);
+    const last = Math.min(length, Math.ceil((scroll + viewport + 88) / scale));
+    for (let ordinal = first; ordinal < last; ordinal += tileFrames) {
+      const tileWidth = Math.min(tileFrames, length - ordinal) * scale;
+      const index = Math.min(filmstrip.count - 1, Math.floor(ordinal / filmstrip.step));
+      const ratio = Math.max(tileWidth / filmstrip.cellWidth, tileHeight / filmstrip.cellHeight);
+      const cellWidth = filmstrip.cellWidth * ratio;
+      const cellHeight = filmstrip.cellHeight * ratio;
+      const x = (tileWidth - cellWidth) / 2 - (index % filmstrip.columns) * cellWidth;
+      const y = (tileHeight - cellHeight) / 2 - Math.floor(index / filmstrip.columns) * cellHeight;
+      tiles.push({ frame: ordinal, style: { left: ordinal * scale, width: tileWidth, height: tileHeight,
+        backgroundImage: `url(${filmstrip.url})`, backgroundSize: `${filmstrip.columns * cellWidth}px ${filmstrip.rows * cellHeight}px`,
+        backgroundPosition: `${x}px ${y}px` } });
+    }
+  }
   const tickDistance = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600, 18000, 36000]
     .find((value) => value * scale >= 65) ?? Math.max(1, Math.ceil(100 / scale));
   const ticks: number[] = [];
@@ -184,12 +228,16 @@ export function Timeline(props: Props) {
   const playhead = gesture?.kind === "scrub" ? gesture.frame : frame;
   return <section className="timeline panel" aria-label="剪辑时间轴">
     <div className="timeline-stationary-controls">
-      <button type="button" className="button" disabled={!editable || length < 3 || props.detectingStationary}
-        title={view === "source" ? "在剪辑预览中检测静帧" : "查找连续至少三帧关节角完全相同的区间"}
-        onClick={props.onDetectStationary}>
-        {props.detectingStationary ? <LoaderCircle size={14} className="spin" /> : <ScanLine size={14} />}
-        一键删除静帧
-      </button>
+      <div className="stationary-tools">
+        <button type="button" className="button" disabled={!editable || length < 3 || props.detectingStationary}
+          title={view === "source" ? "在剪辑预览中检测静帧" : "查找连续至少三帧关节角波动在容差内的区间"}
+          onClick={props.onDetectStationary}>
+          {props.detectingStationary ? <LoaderCircle size={14} className="spin" /> : <ScanLine size={14} />}
+          一键删除静帧
+        </button>
+        <button type="button" className="icon-button" disabled={!editable || props.detectingStationary}
+          title="静帧检测设置" aria-label="静帧检测设置" onClick={props.onStationarySettings}><Settings size={15} /></button>
+      </div>
       {props.stationaryFailure ? <small className="inline-error" role="alert">{props.stationaryFailure}</small>
         : <small className="muted" role="status">{props.detectingStationary ? "正在检测静帧"
           : stationaryRanges?.length ? `${stationaryRanges.length} 段待处理`
@@ -220,9 +268,15 @@ export function Timeline(props: Props) {
           onClick={() => props.onEdit({ kind: "redo" })}><Redo2 size={16} /></button>
       </div>
       <div className="timeline-clock"><span>{timecode(playhead, fps)}</span><small>{length ? playhead + 1 : 0} / {length}</small></div>
-      <div className="timeline-actions zoom">
-        <ZoomOut size={15} /><input type="range" aria-label="时间轴缩放" min={0.25} max={8} step={0.25} value={zoom}
-          onChange={(event) => setZoom(Number(event.target.value))} /><ZoomIn size={15} />
+      <div className="timeline-actions zoom" role="group" aria-label="时间轴缩放">
+        <button type="button" className="icon-button" title="适应整段" aria-label="适应整段" disabled={!zoom || !length}
+          onClick={() => changeZoom(0)}><Maximize2 size={14} /></button>
+        <button type="button" className="icon-button" title="缩小时间轴" aria-label="缩小时间轴" disabled={!zoom || !length}
+          onClick={() => changeZoom(zoom - 10)}><ZoomOut size={15} /></button>
+        <input type="range" aria-label="缩放比例" min={0} max={100} step={1} value={zoom} disabled={!length}
+          aria-valuetext={`${Math.round(width / viewport * 100)}%`} onChange={(event) => changeZoom(Number(event.target.value))} />
+        <button type="button" className="icon-button" title="放大时间轴" aria-label="放大时间轴" disabled={zoom === 100 || !length}
+          onClick={() => changeZoom(zoom + 10)}><ZoomIn size={15} /></button>
       </div>
     </div>
     <div className="timeline-body">
@@ -280,7 +334,11 @@ export function Timeline(props: Props) {
                 onClick={() => props.onStationaryRange(range)} />;
             })}
           </div>}
-          {lanes.map((lane) => <div key={lane.type} className={"signal-lane " + lane.type}>
+          {lanes.map((lane) => lane.type === "video" && filmstrip ? <div key={lane.type} className="signal-lane video filmstrip"
+            title={filmstrip.channel + " · 拖动定位，按住 Shift 选择区间"}
+            onPointerDown={beginPointer} onPointerMove={updatePointer} onPointerUp={endPointer} onPointerCancel={() => setDrag(null)}>
+            {tiles.map((tile) => <div key={tile.frame} className="filmstrip-tile" style={tile.style} />)}
+          </div> : <div key={lane.type} className={"signal-lane " + lane.type}>
             {view === "source" && length > 0 && <div className="signal-segment" style={{ width }} />}
             {view === "edited" && visible.map((item) => <div key={item.clip.id} className="signal-segment"
               style={{ left: item.offset * scale, width: Math.max(1, item.length * scale - 1) }} />)}

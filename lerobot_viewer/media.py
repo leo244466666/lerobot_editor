@@ -121,7 +121,7 @@ def video_samples(episode: Episode, channel: str, start: int, end: int) -> Itera
             ]
             if not eligible:
                 if failure:
-                    yield Sample(ordinal, None, kind="decode", message=f"此窗口解码中断：{failure}")
+                    yield Sample(ordinal, None, kind="decode", message=f"视频解码中断：{failure}")
                 else:
                     message = "视频提前结束" if exhausted and not previous else "这一数据行没有匹配的视频帧"
                     yield Sample(ordinal, None, kind="alignment", message=message)
@@ -153,7 +153,7 @@ def samples(episode: Episode, channel: str, start: int, end: int) -> Iterator[Sa
             yield Sample(ordinal, None, kind="decode", message=f"图像无法解码：{exc}")
 
 
-def preview_bytes(sample: Sample, depth: bool) -> bytes:
+def preview_image(sample: Sample, depth: bool) -> Image.Image:
     image = sample.image
     if isinstance(image, av.VideoFrame):
         if depth and image.format.name.startswith("gray"):
@@ -170,9 +170,17 @@ def preview_bytes(sample: Sample, depth: bool) -> bytes:
         image = Image.fromarray(np.uint8(np.clip(np.nan_to_num(array) / maximum, 0, 1) * 255))
     image = image.convert("RGB")
     image.thumbnail((960, 720))
+    return image
+
+
+def preview_jpeg(image: Image.Image) -> bytes:
     output = BytesIO()
     image.save(output, "JPEG", quality=84)
     return output.getvalue()
+
+
+def preview_bytes(sample: Sample, depth: bool) -> bytes:
+    return preview_jpeg(preview_image(sample, depth))
 
 
 def issue_runs(items: list[Sample], channel: str, file: str | None) -> list[dict]:

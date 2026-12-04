@@ -47,7 +47,7 @@ python -m lerobot_viewer
 | `--output` | 指定导出父目录，默认是状态目录下的 `exports/`。填写的导出名称会成为其中的一个新目录，导出位置须在参与剪辑的源数据集之外。 |
 | `--web` | 指定包含 `index.html` 的构建目录，默认使用项目里的 `dist/`。 |
 | `--port` | 指定仅在本机监听的端口，默认 `8765`。 |
-| `--robot-profiles` | 指向机器人配置 JSON，用于定义字段单位、动作时序和可选的 URDF 映射。 |
+| `--robot-profiles` | 指向机器人配置 JSON，用于定义字段单位、动作时序和静帧检测的关节分量。 |
 | `--reader-v21-python` / `--reader-v30-python` | 指向对应 LeRobot 环境中 Python 的绝对路径。 |
 
 如果后端运行在 Ubuntu 工作站，先在工作站上构建前端并启动服务，再在 Mac 的另一个终端建立端口转发。左侧显示工作站上的目录，输入的路径也在工作站上解析。[本地工作台](http://127.0.0.1:8765/)
@@ -94,8 +94,8 @@ python -m lerobot_viewer \
 ## 网页操作
 
 1. **打开示教。** 从左侧文件夹树打开目录，再展开识别出来的数据集并选择一条 episode。可按数据集名或编号搜索，也可在数据集页筛出有异常的 episode。「结构通过」表示目录和元数据快检通过。浏览时发现的解码问题会按相机、源文件和受影响的源数据行记录。
-2. **定位与剪辑。** 在「原始」和「剪辑预览」之间切换。点时间标尺定位，按住 `Shift` 拖标尺可以选区。片段边缘可拖动，片段本身可拖动调整顺序。用目录条目旁的 `+`，或把 episode 拖到时间轴上，可选择一段兼容示教加入工程。
-3. **删除静帧。** 在「剪辑预览」中点击时间轴工具栏上方的「一键删除静帧」。连续至少三帧的关节角完全相同时，会在「静帧」轨标出这一段。左键点击标注后，选「确定删除」同步移除中间的视频帧和数据行，保留首尾两帧。选「取消标注」可以保留整段并移除标记。删除可撤销，后续标注会随时间轴前移。
+2. **定位与剪辑。** 「原始」载入整条源 episode，「剪辑预览」载入整条编辑时间轴。中央 Rerun 显示 Observation 相机画面，视频轨用整段缩略图定位。时间轴默认适应全长，可用放大、缩小按钮或滑块调整，点击「适应整段」回到全览。点击标尺或视频轨定位，按住 `Shift` 拖动可以选区。拖动片段边缘可裁剪，拖动片段可调整顺序。用目录条目旁的 `+`，或把 episode 拖到时间轴上，可选择一段兼容示教加入工程。
+3. **删除静帧。** 在「剪辑预览」中点击「一键删除静帧」。连续至少三帧中，每个关节角的最大波动均在容差内时，会在「静帧」轨标出这一段。容差默认为 `0.0001`，可点按钮右侧的齿轮调整，单位沿用源数据，设为 `0` 时要求完全相同。左键点击标注后，选「确定删除」同步移除中间的视频帧和数据行，保留首尾两帧。选「取消标注」可以保留整段并移除标记。删除可撤销，后续标注会随时间轴前移。
 4. **修改当前帧。** 暂停播放，在剪辑预览中展开右侧的状态、动作或位姿字段。对数字和布尔字段修改后点「保存本帧」。面板显示原值、当前值和源帧信息。支持撤销和重做，修改随工程自动保存到 SQLite。
 5. **检查接头。** 点击时间轴上接头标记，查看相邻画面及配置中的状态变化限制。导出时会拆开未经确认的接头，以及需要按任务变化或时间不连续切分的片段。
 6. **另存数据集。** 点击「导出」，选择格式和输出名称。格式默认沿用源版本。窗口会显示任务状态和最终目录，可取消正在进行的导出。
@@ -125,7 +125,7 @@ python -m lerobot_viewer \
 
 ### 配置机器人字段
 
-从示例创建自己的 JSON，用 `--robot-profiles /absolute/path/to/robot-profiles.json` 加载。最外层键可用 `meta/info.json` 中的 `robot_type` 或数据集绝对路径。绝对路径的配置优先。`fields` 里填写原有字段名、分量名、单位、坐标系和四元数分量索引。`poses` 和 `joints` 决定 Rerun 中的位姿及关节映射。使用 URDF 时填入服务端能读到的绝对路径。[机器人配置模板](robot-profiles.example.json)
+从示例创建自己的 JSON，用 `--robot-profiles /absolute/path/to/robot-profiles.json` 加载。最外层键可用 `meta/info.json` 中的 `robot_type` 或数据集绝对路径。绝对路径的配置优先。`fields` 里填写原有字段名、分量名、单位、坐标系和四元数分量索引。`joints` 用于指定静帧检测比较的关节分量。[机器人配置模板](robot-profiles.example.json)
 
 静帧检测优先比较 `joints` 中指定的关节分量。未配置时，先寻找 `observation.joint_angles`、`observation.joint_positions` 或 `observation.qpos` 一类数值字段，再采用未标记为位姿的数值型 `observation.state`。如果 `observation.state` 混有位姿、夹爪或其他量，在 `joints` 中列出要参与比较的全部关节角分量。
 
@@ -138,7 +138,7 @@ flowchart LR
     D["本地 LeRobot 数据"] --> F["格式解析与时间对齐"]
     F --> A["FastAPI"]
     A <--> S["SQLite 工程与目录索引"]
-    A --> P["按需生成 RRD 预览"]
+    A --> P["整段 Observation 录制与缩略图"]
     P --> R["浏览器中的 Rerun"]
     U["目录树、时间轴、帧编辑栏"] <--> A
     U <--> R
@@ -149,8 +149,8 @@ flowchart LR
 - **目录索引。** FastAPI 按需分页读取用户浏览的服务器目录。点击「打开此文件夹」时才启动后台扫描，并将识别到的数据集位置、episode 元数据和异常写入 SQLite，供剪辑工程定位源数据。浏览器只渲染视口附近的目录行。扫描时检查元数据和文件引用，打开示教后才读取相机画面。
 - **格式差异。** v2.1 通过 `episodes.jsonl` 定位每条示教的 Parquet 和各路视频。v3.0 从 episode 元数据分片读取数据文件编号、全局行范围以及每路视频在共享 MP4 中的开始与结束时间。两种版本统一转换成源行与媒体引用。[LeRobot v3.0 存储布局](https://huggingface.co/docs/lerobot/lerobot-dataset-v3)
 - **精确同步。** 以 Parquet 数据行为时间轴基准。PyAV 用 `PTS × time_base` 换算实际展示时间，再减去视频流的时间原点。v3.0 先把相机在分片中的偏移加到 episode 的局部时间，再匹配画面。当前容差是 `0.49 / FPS` 秒。超出容差或无法解码的画面会标为异常。同一数据行中存储的图像按行读取。[PyAV 时间基准](https://pyav.basswood-io.com/docs/stable/api/time.html)
-- **预览与工程。** 时间轴和右栏按工程修订请求数据。后端按最多 120 帧的窗口生成 RRD，将视频画面、曲线和可用的三维数据记到整数 `edit_frame` 时间轴上。浏览器通过 Rerun 的播放控制与事件接口同步播放头。SQLite 保存片段的源区间、顺序、修订值、接头决定和撤销历史。[Rerun 网页集成](https://rerun.io/docs/viewer/integrations/embed-web) · [Rerun Web Viewer 接口源码](https://github.com/rerun-io/rerun/blob/0.44.0/rerun_js/web-viewer/index.ts)
-- **静帧检测。** 后端按当前剪辑顺序读取 Parquet 关节角并应用工程里的逐帧修改，对数值作精确比较。关节角缺失或非有限时中断连续区间。候选使用半开区间。例如标注 `[12,17)` 时，保留时间轴第 12 和 16 帧，使用区间删除操作移除第 13 到 15 帧。手动编辑使工程修订变化后，可重新检测。
+- **整段预览。** 后端按当前片段顺序生成完整 Observation RRD。PyAV 可用 `libx264` 时，每路相机录成 MP4，并将实际视频时间戳、缩略图和相机对齐信息映射到同一个整数 `edit_frame` 时间轴。缺少编码器时采用逐帧 JPEG。首次载入需要生成整段录制，片段顺序和源帧范围一致时复用缓存。网页播放、定位和缩放共用这套帧号。[Rerun 网页集成](https://rerun.io/docs/viewer/integrations/embed-web) · [Rerun Web Viewer 接口源码](https://github.com/rerun-io/rerun/blob/0.44.0/rerun_js/web-viewer/index.ts)
+- **工程与静帧检测。** SQLite 保存片段的源区间、顺序、修订值、接头决定和撤销历史。后端读取 Parquet 关节角并应用工程里的逐帧修改，以每个关节在候选段内的最大值减最小值与容差比较。关节角缺失或非有限时中断连续区间。候选使用半开区间。例如标注 `[12,17)` 时，保留时间轴第 12 和 16 帧，使用区间删除操作移除第 13 到 15 帧。容差保存在当前浏览器里，修改后可重新检测。
 - **导出。** 后台任务按提交时的工程修订读取原始数据和真实画面。它重建帧号、时间戳、任务映射与统计，重新编码选中的视频帧。v2.1 按 episode 写文件，v3.0 还写共享分片及偏移。任务在临时目录写出并回读验证视频的帧数和时间，成功后将目录改名为最终输出名。
 
 ## 源码文件职责
@@ -181,7 +181,7 @@ flowchart LR
 | `lerobot_viewer/formats.py` | 识别 v2.1 和 v3.0，解析元数据、分片、任务和字段，按 episode 读取 Parquet。 |
 | `lerobot_viewer/media.py` | 用 PyAV 解码相机视频，按展示时间匹配帧，读取内嵌图像并整理异常区间。 |
 | `lerobot_viewer/projects.py` | 保存剪辑工程和修订记录，检测静帧，执行裁剪、拆分、拼接、改值和撤销，判断接头是否可作为连续轨迹。 |
-| `lerobot_viewer/preview.py` | 创建 Rerun 录制窗口、生成接头预览图，加载配置中的姿态与 URDF。 |
+| `lerobot_viewer/preview.py` | 创建整段 Observation 录制，生成视频轨缩略图和接头预览图。 |
 | `lerobot_viewer/export.py` | 执行后台导出、视频编码、格式写出、统计计算、输出回读及来源追踪。 |
 | `lerobot_viewer/readback.py` | 用对应版本的官方 LeRobotDataset 打开导出结果并核对首尾帧。 |
 | `lerobot_viewer/training.py` | 提供读取训练索引的 `ValidStartsDataset` 包装器。 |
@@ -195,7 +195,7 @@ flowchart LR
 | `src/DatasetOverview.tsx` | 数据集摘要、episode 列表及异常筛选。 |
 | `src/Editor.tsx` | 连接时间轴、Rerun 和右栏，管理播放状态、编辑命令、工程修订及导出进度。 |
 | `src/RerunPanel.tsx` | 初始化官方 Web Viewer、加载 RRD、发送定位和播放命令并接收回调。 |
-| `src/Timeline.tsx` | 绘制标尺、播放头、片段和数据轨，处理拖动、选区、裁剪、静帧标注和接头定位。 |
+| `src/Timeline.tsx` | 绘制整段缩略图、标尺、播放头和数据轨，处理缩放、拖动、选区、裁剪和静帧标注。 |
 | `src/Inspector.tsx` | 显示帧来源、相机对齐情况、字段原值与当前值，并提交逐帧修改。 |
 | `src/Dialogs.tsx` | 加入片段、删除静帧、异常详情、接头对照和导出对话框。 |
 | `src/api.ts` | 封装 HTTP 请求、编辑提交、预览和时间格式。 |

@@ -54,6 +54,12 @@ def int_arg(value: object, label: str) -> int:
     return value
 
 
+def joint_span(bounds: list[tuple[int | float, int | float]], sample: tuple[int | float, ...],
+               tolerance: float) -> list[tuple[int | float, int | float]] | None:
+    extended = [(min(low, value), max(high, value)) for (low, high), value in zip(bounds, sample, strict=True)]
+    return extended if all(high - low <= tolerance for low, high in extended) else None
+
+
 def new_clip(dataset: str, episode: int, start: int, end: int, length: int, stamp: str, label: str) -> dict:
     if not 0 <= start < end <= length:
         raise DatasetError("片段范围超出源 episode")
@@ -201,14 +207,18 @@ class Editing:
             raise DatasetError(f"无法读取 {episode.source.root.name} 的关节角，请在机器人配置的 joints 中指定字段和分量")
         return tuple(sorted(selected.items()))
 
-    def stationary_ranges(self, document: dict) -> list[dict]:
+    def stationary_ranges(self, document: dict, tolerance: float = 0.0) -> list[dict]:
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise DatasetError("静帧容差必须是非负有限数值")
         length = total(document)
         if length < 3:
             return []
         loaded = self.episodes(document["clips"])
         result: list[dict] = []
         start = 0
-        previous = None
+        previous_layout = None
+        previous_sample = ()
+        bounds = []
         has_values = False
         for run in runs(document, 0, length):
             episode = loaded[run.clip["dataset"], run.clip["episode"]]
@@ -226,13 +236,26 @@ class Editing:
                                         (type(part) is float and not math.isfinite(part)) for part in parts):
                         break
                     values.append(tuple(parts))
-                current = (joints, tuple(values)) if len(values) == len(columns) else None
-                has_values = has_values or current is not None
-                if current != previous:
-                    if previous is not None and frame - start >= 3:
-                        result.append({"start": start, "end": frame})
-                    start, previous = frame, current
-        if previous is not None and length - start >= 3:
+                layout = (joints, tuple(map(len, values))) if len(values) == len(columns) else None
+                sample = tuple(value for group in values for value in group) if layout is not None else ()
+                has_values = has_values or layout is not None
+                same_layout = layout is not None and layout == previous_layout
+                extended = joint_span(bounds, sample, tolerance) if same_layout else None
+                if extended is not None:
+                    bounds, previous_sample = extended, sample
+                    continue
+
+                next_bounds = [(value, value) for value in sample]
+                if previous_layout is not None and frame - start >= 3:
+                    result.append({"start": start, "end": frame})
+                elif same_layout:
+                    # Keep a matching two-frame suffix when a short run cannot be marked.
+                    suffix = joint_span(next_bounds, previous_sample, tolerance)
+                    if suffix is not None:
+                        start, bounds, previous_sample = frame - 1, suffix, sample
+                        continue
+                start, bounds, previous_layout, previous_sample = frame, next_bounds, layout, sample
+        if previous_layout is not None and length - start >= 3:
             result.append({"start": start, "end": length})
         if not has_values:
             raise DatasetError("没有读到完整的关节角数据，请检查关节字段、分量索引及缺失值")

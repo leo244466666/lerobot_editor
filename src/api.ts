@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { Edit, ExportJob, ExportOptions, Project, RecordingWindow, ViewMode } from "./types";
+import type { Edit, ExportJob, ExportOptions, Project, Recording, ViewMode } from "./types";
 
 export class RequestError extends Error {
   constructor(message: string, readonly status: number) {
@@ -35,9 +35,9 @@ export const rootPath = (id: string) => "/roots/" + id;
 export const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 export const isAbort = (error: unknown) => error instanceof DOMException && error.name === "AbortError";
 
-export function preview(project: Project, frame: number, view: ViewMode, signal?: AbortSignal) {
-  const query = new URLSearchParams({ rev: String(project.revision), frame: String(frame), view });
-  return request<RecordingWindow>(projectPath(project.id) + "/window?" + query, { signal });
+export function preview(project: Project, view: ViewMode, signal?: AbortSignal) {
+  const query = new URLSearchParams({ rev: String(project.revision), view });
+  return request<Recording>(projectPath(project.id) + "/recording?" + query, { signal });
 }
 
 export function edit(project: Project, op: Edit) {

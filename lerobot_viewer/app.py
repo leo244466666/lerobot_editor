@@ -144,16 +144,25 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
         return projects.apply(project, request.revision, request.request_id, request.op)
 
     @app.get("/api/projects/{project}/stationary-ranges")
-    def stationary_ranges(project: str, rev: int = Query(ge=0)):
+    def stationary_ranges(project: str, rev: int = Query(ge=0),
+                          tolerance: float = Query(0.0, ge=0, allow_inf_nan=False)):
         state = projects.get(project)
         if state["revision"] != rev:
             raise Conflict("工程已更新，请重新检测静帧")
-        return {"revision": rev, "ranges": editing.stationary_ranges(state["document"])}
+        return {"revision": rev, "tolerance": tolerance,
+                "ranges": editing.stationary_ranges(state["document"], tolerance)}
 
-    @app.get("/api/projects/{project}/window")
-    def preview(project: str, rev: int = Query(ge=0), frame: int = Query(ge=0),
-                view: Literal["source", "edited"] = "edited"):
-        return previews.window(projects.get(project), rev, view, frame)
+    @app.get("/api/projects/{project}/recording")
+    def preview(project: str, rev: int = Query(ge=0), view: Literal["source", "edited"] = "edited"):
+        return previews.recording(projects.get(project), rev, view)
+
+    @app.get("/api/projects/{project}/window", include_in_schema=False)
+    def legacy_preview(project: str, rev: int = Query(ge=0), frame: int = Query(ge=0),
+                       view: Literal["source", "edited"] = "edited"):
+        result = previews.recording(projects.get(project), rev, view)
+        if frame >= result["length"]:
+            raise DatasetError("帧号超出可播放范围")
+        return {**result, "start": 0, "end": result["length"]}
 
     @app.get("/api/projects/{project}/seams/{key}")
     def seam(project: str, key: str, rev: int = Query(ge=0)):
@@ -167,14 +176,15 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
         contents = previews.still(projects.get(project), rev, frame, channel)
         return Response(contents, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    @app.get("/api/recordings/{key}.rrd")
-    def recording(key: str):
+    @app.get("/api/recordings/{key}.{extension}")
+    def recording(key: str, extension: Literal["rrd", "jpg"]):
         if not re.fullmatch(r"[0-9a-f]{32}", key):
             raise Missing("找不到录制")
-        path = previews.cache / f"{key}.rrd"
+        path = previews.cache / f"{key}.{extension}"
         if not path.is_file():
             raise Missing("预览已过期")
-        return FileResponse(path, media_type="application/octet-stream", headers={"Cache-Control": "private, max-age=300"})
+        content_type = "image/jpeg" if extension == "jpg" else "application/octet-stream"
+        return FileResponse(path, media_type=content_type, headers={"Cache-Control": "private, max-age=300"})
 
     @app.get("/api/projects/{project}/exports")
     def list_exports(project: str):

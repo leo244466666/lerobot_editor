@@ -106,6 +106,7 @@ export interface FrameRange {
 
 export interface StationaryScan {
   revision: number;
+  tolerance: number;
   ranges: FrameRange[];
 }
 
@@ -150,19 +151,30 @@ export interface FieldSpec {
   coordinate: string | null;
 }
 
-export interface RecordingWindow {
+export interface Filmstrip {
+  url: string;
+  channel: string;
+  step: number;
+  count: number;
+  columns: number;
+  rows: number;
+  cellWidth: number;
+  cellHeight: number;
+}
+
+export interface Recording {
   key: string;
   url: string;
   view: ViewMode;
   timeline: string;
   revision: number;
-  start: number;
-  end: number;
   length: number;
   fps: number;
   fields: FieldSpec[];
   cameras: string[];
   frames: Frame[];
+  filmstrip: Filmstrip | null;
+  hasIssues: boolean;
 }
 
 export interface MediaIssue {

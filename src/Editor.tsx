@@ -2,14 +2,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, ChevronRight, Download, LoaderCircle } from "lucide-react";
 import { edit, errorText, isAbort, post, preview, projectPath, request, RequestError, startExport } from "./api";
-import { ExportDialog, InsertDialog, IssuesDialog, SeamDialog, StationaryDialog } from "./Dialogs";
+import { ExportDialog, InsertDialog, IssuesDialog, SeamDialog, StationaryDialog, StationarySettingsDialog } from "./Dialogs";
 import { Inspector } from "./Inspector";
 import { RerunPanel } from "./RerunPanel";
 import type { RerunControls } from "./RerunPanel";
 import { Timeline } from "./Timeline";
 import type { Lane } from "./Timeline";
 import type {
-  Configuration, Dataset, Edit, EpisodeSummary, ExportJob, ExportOptions, Frame, FrameRange, Project, RecordingWindow,
+  Configuration, Dataset, Edit, EpisodeSummary, ExportJob, ExportOptions, Frame, FrameRange, Project, Recording,
   Seam, StationaryScan, ViewMode,
 } from "./types";
 
@@ -27,9 +27,23 @@ interface Props {
   onIssueFound: () => void;
 }
 
-type Display = { recording: RecordingWindow; frame: Frame };
+type Display = { recording: Recording; frame: Frame };
 type Navigation = { project: Project; view: ViewMode; length: number };
 type EditFeedback = { onSaved?: (updated: Project) => void; onError?: (message: string) => void };
+type RecordingLoad = {
+  revision: number; view: ViewMode; controller: AbortController; result: Promise<Recording>;
+};
+
+const TOLERANCE_KEY = "lerobot-viewer.stationaryTolerance";
+
+function storedTolerance() {
+  try {
+    const saved = window.localStorage.getItem(TOLERANCE_KEY);
+    const value = Number(saved);
+    if (saved !== null && Number.isFinite(value) && value >= 0) return value;
+  } catch { /* Browser storage may be unavailable. */ }
+  return 0.0001;
+}
 
 function projectFrame(project: Project, previous: Frame | null, fallback: number): number {
   let start = 0;
@@ -62,6 +76,8 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
   const [stationaryTarget, setStationaryTarget] = useState<FrameRange | null>(null);
   const [detectingStationary, setDetectingStationary] = useState(false);
   const [stationaryFailure, setStationaryFailure] = useState("");
+  const [stationaryTolerance, setStationaryTolerance] = useState(storedTolerance);
+  const [stationarySettings, setStationarySettings] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [jobs, setJobs] = useState<ExportJob[]>([]);
 
@@ -72,16 +88,16 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
   const changing = useRef(false);
   const fetching = useRef(false);
   const playingRef = useRef(false);
-  const inFlight = useRef<AbortController | null>(null);
+  const inFlight = useRef<RecordingLoad | null>(null);
   const stationaryRequest = useRef<AbortController | null>(null);
-  const prefetching = useRef(new Map<number, AbortController>());
-  const cache = useRef(new Map<string, RecordingWindow>());
+  const cache = useRef(new Map<ViewMode, Recording>());
   const mounted = useRef(true);
   const previousMode = useRef<ViewMode>("edited");
   const lastEditedFrame = useRef(0);
   const issueNotifications = useRef(new Set<string>());
   const length = view === "source" ? episode.length : project.length;
-  const activeStationary = view === "edited" && stationary?.revision === project.revision ? stationary : null;
+  const activeStationary = view === "edited" && stationary?.revision === project.revision
+    && stationary.tolerance === stationaryTolerance ? stationary : null;
   const context = useRef<Navigation>({ project, view, length });
   const issueCallback = useRef(onIssueFound);
   issueCallback.current = onIssueFound;
@@ -92,8 +108,8 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     setPlaying(value);
   }
 
-  function setActive(recording: RecordingWindow, ordinal: number) {
-    const item = recording.frames[ordinal - recording.start];
+  function setActive(recording: Recording, ordinal: number) {
+    const item = recording.frames[ordinal];
     if (!item) return;
     const next = { recording, frame: item };
     displayRef.current = next;
@@ -103,28 +119,21 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     if (recording.view === "edited") lastEditedFrame.current = ordinal;
   }
 
-  function remember(recording: RecordingWindow) {
-    cache.current.set(recording.key, recording);
-    while (cache.current.size > 4) {
-      const oldest = cache.current.keys().next().value;
-      if (oldest === undefined) break;
-      cache.current.delete(oldest);
-    }
-  }
-
-  function warm(recording: RecordingWindow) {
-    if (recording.end >= recording.length || prefetching.current.has(recording.end)) return;
-    if ([...cache.current.values()].some((item) => item.revision === recording.revision && item.view === recording.view
-      && item.start === recording.end)) return;
-    const snapshot = context.current;
+  function loadRecording(navigation: Navigation) {
+    const saved = cache.current.get(navigation.view);
+    if (saved?.revision === navigation.project.revision) return Promise.resolve(saved);
+    const pending = inFlight.current;
+    if (pending?.revision === navigation.project.revision && pending.view === navigation.view) return pending.result;
+    pending?.controller.abort();
     const controller = new AbortController();
-    const ordinal = recording.end;
-    prefetching.current.set(ordinal, controller);
-    void preview(snapshot.project, ordinal, snapshot.view, controller.signal).then((next) => {
-      if (!controller.signal.aborted && mounted.current) remember(next);
-    }).catch(() => {}).finally(() => {
-      if (prefetching.current.get(ordinal) === controller) prefetching.current.delete(ordinal);
+    const result = preview(navigation.project, navigation.view, controller.signal).then((recording) => {
+      if (!controller.signal.aborted) cache.current.set(recording.view, recording);
+      return recording;
+    }).finally(() => {
+      if (inFlight.current?.controller === controller) inFlight.current = null;
     });
+    inFlight.current = { controller, result, revision: navigation.project.revision, view: navigation.view };
+    return result;
   }
 
   async function seek(value: number, resume = false) {
@@ -133,32 +142,26 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     const frame = Math.max(0, Math.min(navigation.length - 1, Math.round(value)));
     if (!Number.isFinite(frame)) return;
     target.current = frame;
+    setCursor(frame);
     const serial = ++seekSerial.current;
-    inFlight.current?.abort();
-    const controller = new AbortController();
-    inFlight.current = controller;
-    const current = () => mounted.current && serial === seekSerial.current
-      && context.current.project.id === navigation.project.id && context.current.project.revision === navigation.project.revision
+    const sameRecording = () => mounted.current && context.current.project.id === navigation.project.id
+      && context.current.project.revision === navigation.project.revision
       && context.current.view === navigation.view;
+    const current = () => serial === seekSerial.current && sameRecording();
     fetching.current = true;
     setSeeking(true);
     setFailure("");
     markPlaying(resume);
     try {
-      const existing = [...cache.current.values()].find((item) => item.revision === navigation.project.revision
-        && item.view === navigation.view && item.start <= frame && frame < item.end);
-      const recording = existing ?? await preview(navigation.project, frame, navigation.view, controller.signal);
+      const recording = await loadRecording(navigation);
       if (!current()) return;
-      remember(recording);
-      const shown = await viewer.current?.show(recording, frame, resume, current);
+      const shown = await viewer.current?.show(recording, frame, resume, current, sameRecording);
       if (!shown || !current()) return;
       setActive(recording, frame);
-      if (!issueNotifications.current.has(recording.key) &&
-          recording.frames.some((item) => Object.values(item.media).some((value) => value.status !== "ok"))) {
+      if (recording.hasIssues && !issueNotifications.current.has(recording.key)) {
         issueNotifications.current.add(recording.key);
         issueCallback.current();
       }
-      if (resume) warm(recording);
     } catch (error) {
       if (current() && !isAbort(error)) {
         displayRef.current = null;
@@ -179,22 +182,22 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
 
   useEffect(() => () => {
     mounted.current = false;
-    inFlight.current?.abort();
+    inFlight.current?.controller.abort();
     stationaryRequest.current?.abort();
-    prefetching.current.forEach((controller) => controller.abort());
   }, []);
 
   useEffect(() => {
     ++seekSerial.current;
-    inFlight.current?.abort();
+    inFlight.current?.controller.abort();
+    inFlight.current = null;
     stationaryRequest.current?.abort();
     stationaryRequest.current = null;
     setDetectingStationary(false);
     setStationaryFailure("");
     setStationaryTarget(null);
-    prefetching.current.forEach((controller) => controller.abort());
-    prefetching.current.clear();
-    cache.current.clear();
+    for (const [mode, recording] of cache.current) {
+      if (recording.revision !== project.revision) cache.current.delete(mode);
+    }
     setSelection(null);
     markPlaying(false);
     if (!length) {
@@ -221,27 +224,17 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     if (insertion && view === "source") setView("edited");
   }, [insertion, view]);
 
-  function onNativeFrame(ordinal: number, recording: RecordingWindow) {
+  function onNativeFrame(ordinal: number, recording: Recording) {
     const displayed = displayRef.current;
-    if (!displayed || fetching.current || changing.current || displayed.recording.key !== recording.key) return;
+    if (fetching.current || changing.current || displayed?.recording !== recording) return;
     const frame = Math.round(ordinal);
-    if (frame < recording.start || frame >= recording.end) return;
+    if (frame < 0 || frame >= recording.length) return;
     if (frame !== displayed.frame.frame) setActive(recording, frame);
-    if (playingRef.current && frame >= recording.end - 1 && recording.end < recording.length) {
-      void seek(recording.end, true);
-    }
   }
 
-  function onNativePlay(active: boolean, recording: RecordingWindow) {
-    const displayed = displayRef.current;
-    if (!displayed || fetching.current || changing.current || displayed.recording.key !== recording.key) return;
-    if (!active && playingRef.current && recording.end < recording.length &&
-        displayed.frame.frame >= recording.end - 1) {
-      void seek(recording.end, true);
-    } else {
-      markPlaying(active);
-      if (active) warm(recording);
-    }
+  function onNativePlay(active: boolean, recording: Recording) {
+    if (fetching.current || changing.current || displayRef.current?.recording !== recording) return;
+    markPlaying(active);
   }
 
   function togglePlay() {
@@ -294,7 +287,8 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     setStationary(null);
     setStationaryFailure("");
     try {
-      const result = await request<StationaryScan>(projectPath(project.id) + "/stationary-ranges?rev=" + project.revision,
+      const query = new URLSearchParams({ rev: String(project.revision), tolerance: String(stationaryTolerance) });
+      const result = await request<StationaryScan>(projectPath(project.id) + "/stationary-ranges?" + query,
         { cache: "no-store", signal: controller.signal });
       if (!controller.signal.aborted && context.current.project.revision === result.revision
           && context.current.view === "edited") setStationary(result);
@@ -311,13 +305,23 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     }
   }
 
+  function saveStationaryTolerance(value: number) {
+    if (value !== stationaryTolerance) {
+      setStationaryTolerance(value);
+      setStationary(null);
+      setStationaryFailure("");
+      try { window.localStorage.setItem(TOLERANCE_KEY, String(value)); } catch { /* Keep the session setting. */ }
+    }
+    setStationarySettings(false);
+  }
+
   function finishStationaryRange(range: FrameRange, updated?: Project) {
     const removed = updated ? project.length - updated.length : 0;
     setStationary((current) => {
       if (current?.revision !== project.revision) return current;
       const ranges = current.ranges.filter((item) => item.start !== range.start).map((item) =>
         removed > 0 && item.start >= range.end ? { start: item.start - removed, end: item.end - removed } : item);
-      return { revision: updated?.revision ?? current.revision, ranges };
+      return { ...current, revision: updated?.revision ?? current.revision, ranges };
     });
     setStationaryTarget(null);
     setStationaryFailure("");
@@ -399,7 +403,8 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     } catch (error) { setFailure(errorText(error)); }
   }
 
-  const recording = display?.recording;
+  const shown = display?.recording;
+  const recording = shown?.revision === project.revision && shown.view === view ? shown : undefined;
   const media = recording?.cameras ?? [...dataset.videoKeys, ...dataset.imageKeys];
   const lanes: Lane[] = [];
   if (media.length) lanes.push({ label: "相机 " + media.length, type: "video" });
@@ -427,20 +432,23 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
       <div className="stage">
         <div className="viewer-stage">
           <RerunPanel ref={viewer} onFrame={onNativeFrame} onPlay={onNativePlay} />
-          {seeking && <div className="stage-progress" role="status"><LoaderCircle size={14} className="spin" />正在定位</div>}
+          {seeking && !recording && <div className="stage-progress" role="status">
+            <LoaderCircle size={14} className="spin" />正在载入整段 Observation</div>}
           {!length && <div className="viewer-overlay"><span>时间轴为空</span></div>}
         </div>
         <Timeline project={project} fps={recording?.fps || dataset.fps || 30} length={length}
           frame={cursor} playing={playing} view={view} selection={selection} selected={selected}
+          filmstrip={recording?.filmstrip ?? null}
           stationaryRanges={activeStationary?.ranges ?? null} detectingStationary={detectingStationary}
           stationaryFailure={stationaryTarget ? "" : stationaryFailure} onDetectStationary={() => void detectStationary()}
+          onStationarySettings={() => setStationarySettings(true)}
           lanes={lanes} busy={mutating} onSelectClip={setSelected} onSelectRange={setSelection}
           onSeek={(frame) => void seek(frame)} onPlay={togglePlay} onEdit={(operation) => void apply(operation)}
           onInsert={(source, before) => { void seek(target.current); setView("edited"); onInsert({ episode: source, before }); }}
           onSeam={(item) => { void seek(target.current); setSeam(item); }}
           onStationaryRange={(range) => { setStationaryFailure(""); void seek(range.start); setStationaryTarget(range); }} />
       </div>
-      <Inspector frame={display?.frame ?? null} fields={recording?.fields ?? []} waiting={seeking}
+      <Inspector frame={recording ? display?.frame ?? null : null} fields={recording?.fields ?? []} waiting={seeking}
         readOnly={view === "source" || playing || seeking || mutating || recording?.revision !== project.revision}
         onEdit={(operation) => void apply(operation)} onIssues={() => {
           const source = display?.frame.source;
@@ -452,7 +460,10 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
       <button type="button" className="text-button" onClick={() => setIssues(episode)}>查看源数据异常</button>
     </div>
     {issues && <IssuesDialog episode={issues} close={() => setIssues(null)} />}
-    {stationaryTarget && activeStationary && <StationaryDialog range={stationaryTarget} busy={mutating} failure={stationaryFailure}
+    {stationarySettings && <StationarySettingsDialog tolerance={stationaryTolerance}
+      close={() => setStationarySettings(false)} save={saveStationaryTolerance} />}
+    {stationaryTarget && activeStationary && <StationaryDialog range={stationaryTarget} tolerance={activeStationary.tolerance}
+      busy={mutating} failure={stationaryFailure}
       close={() => { if (!changing.current) { setStationaryTarget(null); setStationaryFailure(""); } }}
       dismiss={() => finishStationaryRange(stationaryTarget)} confirm={() => removeStationary(stationaryTarget)} />}
     {seam && <SeamDialog project={project} seam={seam} cameras={media} close={() => setSeam(null)} decide={async (yes) => {

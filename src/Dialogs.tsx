@@ -53,13 +53,34 @@ export function InsertDialog({ episode, close, submit }: {
   </Dialog>;
 }
 
-export function StationaryDialog({ range, busy, failure, close, dismiss, confirm }: {
-  range: FrameRange; busy: boolean; failure: string; close: () => void; dismiss: () => void; confirm: () => void;
+export function StationarySettingsDialog({ tolerance, close, save }: {
+  tolerance: number; close: () => void; save: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(tolerance));
+  const value = Number(draft);
+  const valid = Boolean(draft.trim()) && Number.isFinite(value) && value >= 0;
+  return <Dialog title="静帧检测设置" close={close}>
+    <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); if (valid) save(value); }}>
+      <label>关节角最大波动<input type="number" value={draft} required min={0} step="any"
+        onChange={(event) => setDraft(event.target.value)} /></label>
+      <p className="muted">按源数据单位比较每个关节在整段内的最大值和最小值。设为 0 时要求关节角完全相同。</p>
+      <div className="dialog-footer">
+        <button type="button" className="button" onClick={close}>取消</button>
+        <button type="submit" className="button primary" disabled={!valid}>保存</button>
+      </div>
+    </form>
+  </Dialog>;
+}
+
+export function StationaryDialog({ range, tolerance, busy, failure, close, dismiss, confirm }: {
+  range: FrameRange; tolerance: number; busy: boolean; failure: string;
+  close: () => void; dismiss: () => void; confirm: () => void;
 }) {
   const last = range.end - 1;
   return <Dialog title="删除这段静止帧？" close={close}>
     <div className="dialog-form">
-      <p>时间轴第 <strong>{range.start}–{last}</strong> 帧的关节角完全相同。</p>
+      <p>时间轴第 <strong>{range.start}–{last}</strong> 帧的关节角
+        {tolerance === 0 ? "完全相同。" : `波动在 ${tolerance} 的容差内。`}</p>
       <p>保留第 {range.start} 帧和第 {last} 帧，删除中间 {last - range.start - 1} 帧。</p>
       {failure && <p className="inline-error" role="alert">{failure}</p>}
       <div className="dialog-footer">
