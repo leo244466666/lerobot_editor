@@ -84,7 +84,40 @@ export interface Clip {
 export interface Seam {
   key: string;
   frame: number;
+  leftFrame: number;
+  rightFrame: number;
+  natural: boolean;
   approved: boolean;
+  smoothing: Smoothing | null;
+}
+
+export type TransitionVideo = "hold_left" | "hold_right" | "crossfade" | "morph";
+
+export interface SmoothingSettings {
+  positionThreshold: number;
+  rotationThreshold: number;
+  maxLinearSpeed: number;
+  maxAngularSpeed: number;
+  maxFrames: number;
+  video: TransitionVideo;
+}
+
+export interface SmoothingDraft {
+  enabled: boolean;
+  method: "auto" | "fixed";
+  frames: number;
+  video: TransitionVideo;
+  settings: SmoothingSettings;
+}
+
+export interface Smoothing extends SmoothingDraft {
+  automatic: boolean;
+  reason?: string;
+}
+
+export interface SmoothingInfo {
+  motion: { position: number; rotation: number | null; fps: number; poses: string[] } | null;
+  reason: string | null;
 }
 
 export interface Project {
@@ -96,6 +129,7 @@ export interface Project {
   undo: boolean;
   redo: boolean;
   document: { clips: Clip[] };
+  clipStarts: Record<string, number>;
   seams: Seam[];
 }
 
@@ -120,6 +154,8 @@ export type Edit =
   | { kind: "setField"; frame: number; field: string; values: Scalar[] }
   | { kind: "resetField"; frame: number; field: string }
   | { kind: "join"; key: string; approved: boolean }
+  | ({ kind: "setSmoothing"; key: string } & SmoothingDraft)
+  | { kind: "autoSmoothing"; settings: SmoothingSettings }
   | { kind: "undo" | "redo" };
 
 export interface Alignment {
@@ -132,10 +168,20 @@ export interface Alignment {
   message: string | null;
 }
 
+export interface SourceFrame {
+  dataset: string;
+  label: string;
+  episode: number;
+  ordinal: number;
+  frame: number;
+  time: number;
+}
+
 export interface Frame {
   frame: number;
   clip: string;
-  source: { dataset: string; label: string; episode: number; ordinal: number; frame: number; time: number };
+  source: SourceFrame;
+  synthetic?: { key: string; index: number; count: number; video: TransitionVideo; left: SourceFrame; right: SourceFrame };
   task: string | null;
   fields: Record<string, { raw: Json; value: Json; changed: boolean }>;
   media: Record<string, Alignment>;
@@ -206,6 +252,8 @@ export interface ExportOptions {
   training: "mask" | "standard";
   history_offsets: number[];
   action_offsets: number[];
+  smoothing_actions?: "absolute" | "next_state" | "delta_state" | "mask";
+  smoothing_state_field?: string;
 }
 
 export interface ExportJob {
@@ -224,6 +272,7 @@ export interface ExportJob {
     episodes: number;
     frames: number;
     invalidActions: number;
+    syntheticFrames?: number;
     validStarts: number;
     officialReadback: boolean;
   };

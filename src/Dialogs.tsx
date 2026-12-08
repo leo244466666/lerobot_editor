@@ -4,7 +4,7 @@ import type { FormEvent, ReactNode } from "react";
 import { AlertTriangle, Download, ImageOff, LoaderCircle, X } from "lucide-react";
 import { datasetPath, errorText, isAbort, projectPath, request } from "./api";
 import type {
-  Assessment, Configuration, EpisodeSummary, ExportJob, ExportOptions, FrameRange, Issues, Project, Seam, Version,
+  Assessment, Configuration, EpisodeSummary, ExportJob, ExportOptions, FieldSpec, FrameRange, Issues, Project, Seam, Version,
 } from "./types";
 
 export function Dialog({ title, close, children, wide = false }: {
@@ -144,6 +144,7 @@ export function SeamDialog({ project, seam, cameras, close, decide }: {
   }, [path, project.revision, seam.key]);
   const still = (frame: number) => "/api" + path + "/frames/" + frame + "/image?"
     + new URLSearchParams({ rev: String(project.revision), channel: camera });
+  const editableJoin = !seam.natural && !seam.smoothing?.enabled;
   async function apply(yes: boolean) {
     setSubmitting(true);
     if (!await decide(yes)) setSubmitting(false);
@@ -153,24 +154,24 @@ export function SeamDialog({ project, seam, cameras, close, decide }: {
       {cameras.length > 0 && <label>相机<select value={camera}
         onChange={(event) => setCamera(event.target.value)}>{cameras.map((item) => <option key={item}>{item}</option>)}</select></label>}
       {camera && <div className="seam-images">
-        <Still url={still(seam.frame - 1)} caption={"切口前 · 源帧 " + (result?.leftFrame ?? "—")} />
-        <Still url={still(seam.frame)} caption={"切口后 · 源帧 " + (result?.rightFrame ?? "—")} />
+        <Still url={still(seam.leftFrame)} caption={"切口前 · 源帧 " + (result?.leftFrame ?? "—")} />
+        <Still url={still(seam.rightFrame)} caption={"切口后 · 源帧 " + (result?.rightFrame ?? "—")} />
       </div>}
       {failure && <p className="inline-error">{failure}</p>}
       {result?.deltas.map((item) => <div className="seam-score" key={item.field}><code>{item.field}</code>
         <span className={item.passed ? "muted" : "inline-warning"}>最大变化 {item.maxDelta?.toPrecision(5) ?? "—"}</span></div>)}
-      {result?.reasons.map((item) => <p className="inline-warning" key={item}>{item}</p>)}
-      {result?.canApprove && !seam.approved && <label className="checkbox-row">
+      {editableJoin && result?.reasons.map((item) => <p className="inline-warning" key={item}>{item}</p>)}
+      {editableJoin && result?.canApprove && !seam.approved && <label className="checkbox-row">
         <input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} />
         相邻画面的物体、夹爪和接触状态允许连续使用
       </label>}
-      <div className="dialog-footer">
+      {editableJoin ? <div className="dialog-footer">
         <button type="button" className="button" onClick={() => void apply(false)} disabled={submitting}>导出时拆段</button>
         <button type="button" className="button primary" onClick={() => void apply(true)}
           disabled={submitting || !result?.canApprove || (!confirmed && !seam.approved)}>
           {seam.approved ? "已确认连续" : "确认连续"}
         </button>
-      </div>
+      </div> : <div className="dialog-footer"><button type="button" className="button" onClick={close}>关闭</button></div>}
     </div>
   </Dialog>;
 }
@@ -188,6 +189,7 @@ export function JobSummary({ job, cancel }: { job: ExportJob; cancel?: () => voi
     {job.result && <div className="job-result">
       <code>{job.result.path}</code>
       <span>{job.result.episodes} 条 episode · {job.result.frames} 帧 · {job.result.validStarts} 个可训练起点</span>
+      {Boolean(job.result.syntheticFrames) && <span>含 {job.result.syntheticFrames} 帧平滑插帧</span>}
       {job.result.invalidActions > 0 && <span className="inline-warning">训练时使用导出的索引以排除无效动作</span>}
       <span>{job.result.officialReadback ? "已通过配置的官方读取器回读" : "已生成导出文件，官方读取器待配置"}</span>
     </div>}
@@ -203,8 +205,8 @@ function parseOffsets(text: string): number[] {
   return [...new Set(parts.map(Number))];
 }
 
-export function ExportDialog({ config, project, defaultVersion, close, submit, jobs, cancel }: {
-  config: Configuration; project: Project; defaultVersion: Version;
+export function ExportDialog({ config, project, fields, defaultVersion, close, submit, jobs, cancel }: {
+  config: Configuration; project: Project; fields: FieldSpec[]; defaultVersion: Version;
   close: () => void; submit: (options: ExportOptions) => Promise<void>; jobs: ExportJob[];
   cancel: (job: ExportJob) => void;
 }) {
@@ -213,14 +215,21 @@ export function ExportDialog({ config, project, defaultVersion, close, submit, j
   const [training, setTraining] = useState<ExportOptions["training"]>("mask");
   const [history, setHistory] = useState("0");
   const [actions, setActions] = useState("0");
+  const [smoothingAction, setSmoothingAction] = useState<ExportOptions["smoothing_actions"] | "">("");
+  const [stateField, setStateField] = useState("observation.state");
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+  const hasSmoothing = project.seams.some((item) => item.smoothing?.enabled);
+  const needsField = smoothingAction === "next_state" || smoothingAction === "delta_state";
   async function apply(event: FormEvent) {
     event.preventDefault();
     setFailure("");
     setSubmitting(true);
     try {
-      await submit({ name, version, training, history_offsets: parseOffsets(history), action_offsets: parseOffsets(actions) });
+      await submit({ name, version, training, history_offsets: parseOffsets(history), action_offsets: parseOffsets(actions),
+        ...(hasSmoothing && smoothingAction ? { smoothing_actions: smoothingAction } : {}),
+        ...(hasSmoothing && needsField ? { smoothing_state_field: stateField.trim() } : {}),
+      });
     } catch (error) { setFailure(errorText(error)); }
     finally { setSubmitting(false); }
   }
@@ -234,9 +243,29 @@ export function ExportDialog({ config, project, defaultVersion, close, submit, j
         </select></label>
         <label>训练端点策略<select value={training}
           onChange={(event) => setTraining(event.target.value as ExportOptions["training"])}>
-          <option value="mask">生成有效起点索引</option><option value="standard">要求所有动作可直接使用</option>
+          <option value="mask">生成有效起点索引</option>
+          <option value="standard" disabled={hasSmoothing && smoothingAction === "mask"}>要求所有动作可直接使用</option>
         </select></label>
       </div>
+      {hasSmoothing && <>
+        <label>合成过渡的动作语义<select required value={smoothingAction} onChange={(event) => {
+          const mode = event.target.value as ExportOptions["smoothing_actions"] | "";
+          setSmoothingAction(mode);
+          if (mode === "mask") setTraining("mask");
+        }}>
+          <option value="" disabled>选择数据集 action 的含义</option>
+          <option value="absolute">绝对目标 · 平滑插值两端动作</option>
+          <option value="next_state">下一帧目标 · 读取下一帧状态</option>
+          <option value="delta_state">状态增量 · 下一帧减当前帧</option>
+          <option value="mask">语义未知 · 保留合成帧并屏蔽过渡动作</option>
+        </select></label>
+        {needsField && <label>与 action 同分量、同顺序、同单位的状态字段
+          <input required value={stateField} list="smoothing-action-fields"
+            onChange={(event) => setStateField(event.target.value)} />
+          <datalist id="smoothing-action-fields">{fields.filter((field) => field.name.startsWith("observation."))
+            .map((field) => <option key={field.name} value={field.name} />)}</datalist>
+        </label>}
+      </>}
       <div className="form-row">
         <label>历史观测帧偏移<input required value={history} onChange={(event) => setHistory(event.target.value)} /></label>
         <label>动作帧偏移<input required value={actions} onChange={(event) => setActions(event.target.value)} /></label>
@@ -245,7 +274,8 @@ export function ExportDialog({ config, project, defaultVersion, close, submit, j
         ? "已配置该版本的 LeRobot 官方读取器，将在写出后回读" : "该版本的官方读取器尚未配置"}</small>
       {failure && <p className="inline-error" role="alert">{failure}</p>}
       <div className="dialog-footer"><span className="muted">{project.length} 帧 · 修订 {project.revision}</span>
-        <button className="button primary" type="submit" disabled={submitting || !project.length}>
+        <button className="button primary" type="submit" disabled={submitting || !project.length ||
+          hasSmoothing && (!smoothingAction || needsField && !stateField.trim())}>
           {submitting ? <LoaderCircle className="spin" size={15} /> : <Download size={15} />}另存为数据集
         </button>
       </div>

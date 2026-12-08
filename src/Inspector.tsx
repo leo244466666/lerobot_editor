@@ -131,22 +131,29 @@ export function Inspector({ frame, fields, readOnly, waiting, onEdit, onIssues }
     <div className="panel-heading"><h2>帧数据</h2>{frame && <small className="mono">#{frame.frame}</small>}</div>
     {!frame || waiting ? <p className="inspector-empty">{waiting ? "正在定位当前帧" : "选择时间轴上的一帧"}</p> :
       <div className="inspector-scroll">
-        <div className="frame-origin">
+        {frame.synthetic ? <div className="frame-origin">
+          <span>平滑插帧 {frame.synthetic.index + 1} / {frame.synthetic.count}</span>
+          <p title={frame.synthetic.left.label + " → " + frame.synthetic.right.label}>
+            源帧 {frame.synthetic.left.frame} → {frame.synthetic.right.frame}
+          </p>
+          <small>动作标签按导出时选择的语义生成</small>
+        </div> : <div className="frame-origin">
           <span>{frame.source.label} / Episode {frame.source.episode}</span>
           <div><small>源帧</small><code>{frame.source.frame}</code><small>源时间</small><code>{frame.source.time.toFixed(4)} s</code></div>
           {frame.task && <p title={frame.task}>{frame.task}</p>}
-        </div>
+        </div>}
         {cameras.length > 0 && <div className="alignment">
           <div className="alignment-title"><h3>相机同步</h3>
-            {cameras.some(([, media]) => media.status !== "ok") &&
+            {cameras.some(([, media]) => media.status !== "ok" && media.status !== "synthetic") &&
               <button type="button" className="text-button" onClick={onIssues}>异常详情</button>}
           </div>
           {cameras.map(([name, media]) => <div className="alignment-row" key={name} title={[
             media.file, media.pts && "PTS " + media.pts + " × " + media.timeBase, media.message,
           ].filter(Boolean).join("\n")}>
-            <span className={"status-dot" + (media.status === "ok" ? "" : " problem")} />
+            <span className={"status-dot" + (media.status === "ok" || media.status === "synthetic" ? "" : " problem")} />
             <span>{name.replace(/^observation\.images\./, "")}</span>
-            {media.status === "ok" ? <code>{media.deltaMs === null ? "同一行" : media.deltaMs.toFixed(2) + " ms"}</code>
+            {media.status === "synthetic" ? <code>平滑合成</code>
+              : media.status === "ok" ? <code>{media.deltaMs === null ? "同一行" : media.deltaMs.toFixed(2) + " ms"}</code>
               : <span className="issue-label"><AlertTriangle size={12} />{media.status === "decode" ? "解码异常" : "缺失或未对齐"}</span>}
           </div>)}
         </div>}

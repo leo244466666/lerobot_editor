@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
+from io import BytesIO
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -29,8 +30,9 @@ from .formats import (
     SUPPORTED, V21_DATA, V21_VIDEO, V30_DATA, V30_EPISODES, V30_VIDEO,
     DatasetError, Episode, encode_value, image_keys, numeric_leaf, typed_array, video_keys,
 )
-from .media import depth_feature, embedded_image, issue_runs, samples
-from .projects import Editing, Run, compatible, natural_join, patched, runs, seam_key, total
+from .media import blend_samples, blend_video_mode, depth_feature, embedded_image, issue_runs, samples
+from .projects import Blend, Editing, Run, blend_endpoints, compatible, natural_join, patched, runs, seam_key, timeline, total
+from .smoothing import ACTION_MODES, pose_fields, vector, weight
 
 QUANTILES = {"q01": 0.01, "q10": 0.1, "q50": 0.5, "q90": 0.9, "q99": 0.99}
 JOB_SCHEMA = """
@@ -209,27 +211,30 @@ class VideoWriter:
 
 @dataclass(frozen=True)
 class OutputEpisode:
-    runs: list[Run]
+    runs: list[Run | Blend]
     task: str
     invalid_actions: frozenset[int]
+    synthetic: frozenset[int]
 
     @property
     def length(self) -> int:
-        return sum(item.end - item.start for item in self.runs)
+        return sum(item.length for item in self.runs)
 
 
 def episode_at(loaded, run: Run) -> Episode:
     return loaded[run.clip["dataset"], run.clip["episode"]]
 
 
-def partitions(editing: Editing, doc: dict, loaded) -> list[OutputEpisode]:
-    groups: list[list[Run]] = []
+def partitions(editing: Editing, doc: dict, loaded, action_mode: str | None) -> list[OutputEpisode]:
+    groups: list[list[Run | Blend]] = []
+    transitions = {section.key: section for section in timeline(doc) if isinstance(section, Blend)}
     for run in runs(doc, 0, total(doc)):
         ep = episode_at(loaded, run)
         if not groups:
             groups.append([])
         elif groups[-1]:
             previous = groups[-1][-1]
+            assert isinstance(previous, Run)
             before = episode_at(loaded, previous)
             adjacent = (
                 natural_join(previous.clip, run.clip)
@@ -237,8 +242,11 @@ def partitions(editing: Editing, doc: dict, loaded) -> list[OutputEpisode]:
                 and abs(ep.times[run.start] - before.times[previous.end - 1] - 1 / ep.source.fps) <= 0.05 / ep.source.fps
             )
             key = seam_key(previous.clip, run.clip)
-            approved = key in doc["approvals"] and editing.assessment(doc, key)["canApprove"]
-            if (not adjacent and not approved) or before.task(previous.end - 1) != ep.task(run.start):
+            bridge = transitions.get(key)
+            if bridge:
+                groups[-1].append(bridge)
+            approved = not bridge and key in doc["approvals"] and editing.assessment(doc, key)["canApprove"]
+            if (not adjacent and not approved and not bridge) or before.task(previous.end - 1) != ep.task(run.start):
                 groups.append([])
         beginning = run.start
         for ordinal in range(run.start + 1, run.end):
@@ -253,38 +261,51 @@ def partitions(editing: Editing, doc: dict, loaded) -> list[OutputEpisode]:
 
     episodes = []
     for group in groups:
-        first, last = group[0], group[-1]
+        first = group[0]
+        assert isinstance(first, Run)
+        last = next(section for section in reversed(group) if isinstance(section, Run))
         ep, tail = episode_at(loaded, first), episode_at(loaded, last)
         columns = set(tail.table.column_names)
         alignment = editing.profile(tail.source).get("action_alignment", "unknown")
-        length = sum(item.end - item.start for item in group)
-        invalid = set()
+        length = sum(item.length for item in group)
+        invalid, synthetic = set(), set()
         has_transition = any(name.startswith("next.") for name in columns) or ("action" in columns and alignment != "same_frame")
         if has_transition and (last.end != tail.spec.length or alignment == "next_frame"):
             invalid.add(length - 1)
-        if has_transition:
-            start = first.output
-            for section in group:
+        start = first.output
+        for section in group:
+            if isinstance(section, Blend):
+                offset = section.output - start
+                synthetic.update(range(offset, offset + section.length))
+                if action_mode == "mask":
+                    invalid.update(range(offset - 1, offset + section.length))
+                if offset + section.length == length and (
+                    action_mode in ("next_state", "delta_state") or any(name.startswith("next.") for name in columns)
+                ):
+                    invalid.add(length - 1)
+            elif has_transition:
                 for ordinal, fields in doc["patches"].get(section.clip["id"], {}).items():
                     i = int(ordinal)
                     if section.start <= i < section.end and any(name.startswith("observation.") for name in fields):
                         offset = section.output + i - section.start - start
                         if offset > 0:
                             invalid.add(offset - 1)
-        episodes.append(OutputEpisode(group, ep.task(first.start), frozenset(invalid)))
+        episodes.append(OutputEpisode(group, ep.task(first.start), frozenset(invalid), frozenset(synthetic)))
     return episodes
 
 
-def materialize(loaded, doc: dict, output: OutputEpisode, number: int, global_start: int, task: int,
-                fps: Fraction) -> tuple[pa.Table, list[dict]]:
+def materialize(editing: Editing, loaded, doc: dict, output: OutputEpisode, number: int, global_start: int, task: int,
+                fps: Fraction, request: dict, cancel: Callable[[], None]) -> tuple[pa.Table, list[dict]]:
     tables = []
     provenance = []
     offset = 0
     for section in output.runs:
-        ep = episode_at(loaded, section)
-        length = section.end - section.start
+        if isinstance(section, Blend):
+            ep, after, left, right = blend_endpoints(section, loaded)
+        else:
+            ep = episode_at(loaded, section)
+        length = section.length
         fields = ep.table.schema
-        source = ep.table.slice(section.start, length)
         portion = range(offset, offset + length)
         rewritten = {
             "frame_index": list(portion), "index": [global_start + i for i in portion],
@@ -292,22 +313,41 @@ def materialize(loaded, doc: dict, output: OutputEpisode, number: int, global_st
             "timestamp": [float(i / fps) for i in portion],
         }
         images = image_keys(ep.source.info)
-        changed = doc["patches"].get(section.clip["id"], {})
-        arrays = []
-        for field in fields:
-            name = field.name
-            effective = source[name]
-            if name in rewritten:
-                effective = typed_array(rewritten[name], field.type)
-            elif name in images:
-                values = [embedded_image(ep, name, i) for i in range(section.start, section.end)]
-                effective = typed_array(values, field.type)
-            elif any(name in changed.get(str(i), {}) for i in range(section.start, section.end)):
-                raw = effective.to_pylist()
-                values = [patched(doc, section.clip, i, name, raw[i - section.start])
-                          for i in range(section.start, section.end)]
-                effective = typed_array(values, field.type)
-            arrays.append(effective)
+        if isinstance(section, Blend):
+            names = [name for name in fields.names if name not in rewritten and name not in images]
+            rows = list(editing.blend_rows(doc, section, loaded, names, request.get("smoothing_actions") == "absolute"))
+            values = {name: [row[name] for row in rows] for name in names}
+            for channel in images:
+                payloads = []
+                for match in blend_samples(ep, after, left, right, channel, length, section.video):
+                    if match.ordinal % 32 == 0:
+                        cancel()
+                    if match.image is None:
+                        raise DatasetError(match.message or f"{channel} 的平滑画面缺失")
+                    buffer = BytesIO()
+                    match.image.save(buffer, "PNG")
+                    payloads.append({"bytes": buffer.getvalue(), "path": None})
+                values[channel] = payloads
+            columns = values | rewritten
+            arrays = [typed_array(columns[field.name], field.type) for field in fields]
+        else:
+            source = ep.table.slice(section.start, length)
+            changed = doc["patches"].get(section.clip["id"], {})
+            arrays = []
+            for field in fields:
+                name = field.name
+                effective = source[name]
+                if name in rewritten:
+                    effective = typed_array(rewritten[name], field.type)
+                elif name in images:
+                    effective = typed_array([embedded_image(ep, name, i) for i in range(section.start, section.end)],
+                                            field.type)
+                elif any(name in changed.get(str(i), {}) for i in range(section.start, section.end)):
+                    raw = effective.to_pylist()
+                    values = [patched(doc, section.clip, i, name, raw[i - section.start])
+                              for i in range(section.start, section.end)]
+                    effective = typed_array(values, field.type)
+                arrays.append(effective)
         table = pa.Table.from_arrays(arrays, schema=fields)
         if tables:
             original = tables[0].schema
@@ -318,41 +358,117 @@ def materialize(loaded, doc: dict, output: OutputEpisode, number: int, global_st
                 raise DatasetError("拼接片段的 Parquet 列类型不一致")
             table = table.replace_schema_metadata(original.metadata)
         tables.append(table)
+        if isinstance(section, Blend):
+            for ordinal, position in enumerate(portion):
+                provenance.append({
+                    "episode_index": number, "index": global_start + position, "frame_index": position,
+                    "timeline_frame": section.output + ordinal, "synthetic": True, "invalid_action": position in output.invalid_actions,
+                    "transition": {"key": section.key, "step": ordinal + 1, "frames": length, "weight": weight(ordinal, length),
+                                   "video": section.video,
+                                   "left": source_trace(ep, left, section.left["id"]),
+                                   "right": source_trace(after, right, section.right["id"])},
+                    "cameras": {}, "edits": {},
+                })
+            offset += length
+            continue
         for position, i in enumerate(range(section.start, section.end), offset):
             fields_changed = changed.get(str(i), {})
             provenance.append({
                 "episode_index": number, "index": global_start + position, "frame_index": position,
-                "source_dataset": ep.source.id, "source_name": ep.source.root.name, "source_version": ep.source.version,
-                "source_fingerprint": ep.stamp, "source_episode": ep.spec.index, "source_frame": ep.frames[i],
-                "source_row": i, "source_timestamp": float(ep.times[i]), "source_data": ep.spec.data_file,
-                "timeline_frame": section.output + i - section.start, "clip_id": section.clip["id"],
-                "invalid_action": position in output.invalid_actions, "cameras": {},
+                **source_trace(ep, i, section.clip["id"]), "timeline_frame": section.output + i - section.start,
+                "synthetic": False, "invalid_action": position in output.invalid_actions, "cameras": {},
                 "edits": {name: {"from": encode_value(ep.table[name][i].as_py()), "to": encode_value(value)}
                           for name, value in fields_changed.items()},
             })
         offset += length
-    return pa.concat_tables(tables), provenance
+    table = pa.concat_tables(tables)
+    if output.synthetic and request.get("smoothing_actions") != "mask":
+        table = transition_targets(table, output, request)
+    return table, provenance
 
 
-def apply_media(editing, loaded, section: Run, name: str, provenance: list[dict], offset: int,
+def source_trace(ep: Episode, ordinal: int, clip: str) -> dict:
+    return {"source_dataset": ep.source.id, "source_name": ep.source.root.name, "source_version": ep.source.version,
+            "source_fingerprint": ep.stamp, "source_episode": ep.spec.index, "source_frame": ep.frames[ordinal],
+            "source_row": ordinal, "source_timestamp": float(ep.times[ordinal]), "source_data": ep.spec.data_file,
+            "clip_id": clip}
+
+
+def transition_targets(table: pa.Table, output: OutputEpisode, request: dict) -> pa.Table:
+    affected = sorted((output.synthetic | {index - 1 for index in output.synthetic}) - output.invalid_actions)
+    editable = [index for index in affected if index + 1 < len(table)]
+    columns = table.column_names
+    mode = request.get("smoothing_actions")
+    if mode in ("next_state", "delta_state") and editable:
+        field = request["smoothing_state_field"]
+        if field not in columns or not field.startswith("observation.") or "action" not in columns:
+            raise DatasetError("生成后继动作需要有效的 observation 状态字段和 action")
+        values, actions = table[field], table["action"].to_pylist()
+        action = table.schema.field("action")
+        leaf = numeric_leaf(action.type)
+        integral = pa.types.is_integer(leaf)
+        if not integral and not pa.types.is_floating(leaf):
+            raise DatasetError("生成后继动作需要数值型 action")
+        for index in editable:
+            current, following = values[index].as_py(), values[index + 1].as_py()
+            a, b = vector(current), vector(following)
+            if a is None or b is None or np.shape(current) != np.shape(actions[index]) or np.shape(current) != np.shape(following):
+                raise DatasetError("指定状态字段与 action 的形状不同，或相邻帧含缺失和非有限数值")
+            result = b if mode == "next_state" else b - a
+            if not np.isfinite(result).all() or (integral and np.any(np.rint(result) != result)):
+                raise DatasetError("生成的后继动作无法用原 action 数值类型保存")
+            array = np.asarray([int(value) for value in result], dtype=object) if integral else result
+            actions[index] = array.reshape(np.shape(current)).tolist()
+        table = table.set_column(columns.index("action"), action, typed_array(actions, action.type))
+    elif mode == "absolute" and "action" in columns:
+        if any(vector(table["action"][index].as_py()) is None for index in output.synthetic):
+            raise DatasetError("合成帧的绝对动作含缺失或非有限数值")
+
+    for name in columns:
+        if not name.startswith("next.") or not editable:
+            continue
+        field = name[len("next."):]
+        if field not in columns or table.schema.field(name).type != table.schema.field(field).type:
+            raise DatasetError(f"合成过渡无法推导 {name}，请为该数据选择屏蔽过渡动作")
+        result = table[name].to_pylist()
+        values = table[field]
+        for index in editable:
+            result[index] = values[index + 1].as_py()
+        table = table.set_column(columns.index(name), table.schema.field(name), typed_array(result, table.schema.field(name).type))
+    return table
+
+
+def apply_media(editing, loaded, section: Run | Blend, name: str, provenance: list[dict], offset: int,
                 writer: VideoWriter | None, wanted: set[int], cancel: Callable[[], None]) -> list:
-    ep = episode_at(loaded, section)
-    ref = ep.spec.videos.get(name)
+    if isinstance(section, Blend):
+        ep, after, left, right = blend_endpoints(section, loaded)
+        stream = blend_samples(ep, after, left, right, name, section.length, section.video)
+        ref, start = None, 0
+    else:
+        ep = episode_at(loaded, section)
+        ref, start = ep.spec.videos.get(name), section.start
+        stream = samples(ep, name, section.start, section.end)
     stats = []
     deep = depth_feature(ep.source.info["features"][name])
-    for match in samples(ep, name, section.start, section.end):
-        local = offset + match.ordinal - section.start
+    for match in stream:
+        local = offset + match.ordinal - start
         if local % 32 == 0:
             cancel()
         if match.image is None:
+            if isinstance(section, Blend):
+                raise DatasetError(f"{name} 的合成画面缺失：{match.message}")
             editing.catalog.record_issues(ep.source.id, ep.spec.index, ep.stamp,
                                          issue_runs([match], name, ref.file if ref else None))
             raise DatasetError(f"episode {ep.spec.index} · {name} · 源帧 {ep.frames[match.ordinal]}：{match.message}")
-        provenance[local]["cameras"][name] = {
-            "file": ref.file if ref else ep.spec.data_file, "pts": match.pts,
-            "time_base": str(match.time_base) if match.time_base is not None else None,
-            "presentation_time": match.time,
-        }
+        if isinstance(section, Blend):
+            mode = blend_video_mode(ep.source.info["features"][name], section.video)
+            provenance[local]["cameras"][name] = {"synthetic": True, "method": mode}
+        else:
+            provenance[local]["cameras"][name] = {
+                "file": ref.file if ref else ep.spec.data_file, "pts": match.pts,
+                "time_base": str(match.time_base) if match.time_base is not None else None,
+                "presentation_time": match.time,
+            }
         if writer is not None:
             writer.add(match.image, first=local == 0)
         elif local in wanted:
@@ -393,14 +509,25 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
         raise DatasetError("时间轴为空")
     loaded = editing.episodes(doc["clips"])
     anchor, _ = editing.catalog.records(state["dataset"], [])
-    base = next(iter(loaded.values()))
     for ep in loaded.values():
         compatible(anchor, ep.source)
         required = set(ep.source.info["features"]) - set(video_keys(ep.source.info))
         if missing := required - set(ep.table.column_names):
             raise DatasetError("Parquet 缺少声明的字段：" + ", ".join(sorted(missing)))
-    output = partitions(editing, doc, loaded)
+    action_mode = request.get("smoothing_actions")
+    has_blend = any(isinstance(section, Blend) for section in timeline(doc))
+    if has_blend and action_mode not in ACTION_MODES:
+        raise DatasetError("导出含合成帧的工程时，请先选择动作语义")
+    if has_blend and action_mode == "delta_state":
+        field = request.get("smoothing_state_field", "observation.state")
+        for ep in loaded.values():
+            profile = editing.profile(ep.source)
+            if (profile.get("fields", {}).get(field, {}).get("quaternion_indices")
+                    or any(pose.field == field and pose.xyzw for pose in pose_fields(ep.source, profile))):
+                raise DatasetError("逐分量差值模式只适用于线性坐标，四元数动作请使用绝对目标")
+    output = partitions(editing, doc, loaded, action_mode)
     invalid_actions = sum(len(item.invalid_actions) for item in output)
+    synthetic_frames = sum(len(item.synthetic) for item in output)
     if invalid_actions and request["training"] == "standard":
         raise DatasetError("剪辑中存在无法保留原动作语义的转移。请使用带训练索引的导出方式")
     fps = Fraction(str(anchor.info["fps"])).limit_denominator(1_000_000)
@@ -420,7 +547,8 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
     (root / "meta").mkdir()
     valid_path = reserved / "valid_starts.parquet"
     valid_schema = pa.schema([("episode_index", pa.int64()), ("frame_index", pa.int64()),
-                              ("index", pa.int64()), ("valid", pa.bool_()), ("invalid_action", pa.bool_())])
+                              ("index", pa.int64()), ("valid", pa.bool_()), ("invalid_action", pa.bool_()),
+                              ("synthetic", pa.bool_())])
     with ExitStack() as files:
         history = files.enter_context((reserved / "provenance.jsonl").open("w", encoding="utf-8"))
         valid_writer = files.enter_context(pq.ParquetWriter(valid_path, valid_schema))
@@ -443,7 +571,8 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
                 for number, item in group:
                     cancel()
                     on_progress("write", number, len(output), f"正在导出 episode {number}")
-                    table, trace = materialize(loaded, doc, item, number, global_start, task_ids[item.task], fps)
+                    table, trace = materialize(editing, loaded, doc, item, number, global_start,
+                                               task_ids[item.task], fps, request, cancel)
                     data_stats = table_stats(table, v3)
                     for camera in videos + images:
                         count = 0
@@ -452,7 +581,7 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
                         for section in item.runs:
                             pixels.extend(apply_media(editing, loaded, section, camera, trace, count,
                                                       shard.get(camera), chosen, cancel))
-                            count += section.end - section.start
+                            count += section.length
                         if camera in images:
                             data_stats[camera] = basic_stats(np.concatenate(pixels), len(pixels), v3, pixels=True)
                     if table_writer is None:
@@ -466,9 +595,15 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
                             offsets_valid(item.length, index, request["history_offsets"])
                             and offsets_valid(item.length, index, request["action_offsets"])
                             and not any(index + offset in item.invalid_actions for offset in request["action_offsets"])
+                            and (action_mode != "mask" or (
+                                index not in item.synthetic
+                                and not any(index + offset in item.synthetic for offset in request["history_offsets"])
+                            ))
                         )
                         valid_count += valid
-                        valid_rows.append({name: record[name] for name in ("episode_index", "frame_index", "index", "invalid_action")}
+                        valid_rows.append({name: record[name] for name in (
+                            "episode_index", "frame_index", "index", "invalid_action", "synthetic",
+                        )}
                                           | {"valid": valid})
                         line(history, record)
                     valid_writer.write_table(pa.Table.from_pylist(valid_rows, schema=valid_schema))
@@ -547,9 +682,10 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
                 raise DatasetError("导出过程中源文件发生变化")
     result = {
         "project": state["id"], "revision": state["revision"], "version": version,
-        "episodes": len(output), "frames": global_start, "invalidActions": invalid_actions,
+        "episodes": len(output), "frames": global_start, "invalidActions": invalid_actions, "syntheticFrames": synthetic_frames,
         "validStarts": valid_count, "historyOffsets": request["history_offsets"],
         "actionOffsets": request["action_offsets"], "training": request["training"],
+        "smoothingActions": action_mode, "smoothingStateField": request.get("smoothing_state_field"),
     }
     return result
 

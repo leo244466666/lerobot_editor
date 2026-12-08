@@ -17,6 +17,7 @@ from .formats import (
     INDEX_FIELDS, DatasetError, Episode, Source, digest, dimensions, encode_value,
     field_group, image_keys, load_episode, numeric_leaf, typed_array, video_keys,
 )
+from .smoothing import blend_value, component_indices, frame_count, pose_fields, required_frames, settings, vector, video_mode, weight
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -45,7 +46,7 @@ def size(clip: dict) -> int:
 
 
 def total(document: dict) -> int:
-    return sum(size(clip) for clip in document["clips"])
+    return sum(section.length for section in timeline(document))
 
 
 def int_arg(value: object, label: str) -> int:
@@ -74,24 +75,65 @@ class Run:
     start: int
     end: int
 
+    @property
+    def length(self) -> int:
+        return self.end - self.start
+
+
+@dataclass(frozen=True)
+class Blend:
+    left: dict
+    right: dict
+    output: int
+    length: int
+    video: str
+
+    @property
+    def key(self) -> str:
+        return seam_key(self.left, self.right)
+
+
+def timeline(document: dict) -> Iterator[Run | Blend]:
+    clips = document["clips"]
+    smoothing = document.get("smoothing", {})
+    offset = 0
+    for index, clip in enumerate(clips):
+        section = Run(clip, offset, clip["start"], clip["end"])
+        yield section
+        offset += section.length
+        if index + 1 < len(clips):
+            right = clips[index + 1]
+            transition = smoothing.get(seam_key(clip, right))
+            if transition and transition["enabled"]:
+                yield Blend(clip, right, offset, transition["frames"], transition["video"])
+                offset += transition["frames"]
+
 
 def runs(document: dict, start: int, end: int) -> Iterator[Run]:
-    offset = 0
-    for clip in document["clips"]:
-        length = size(clip)
-        left, right = max(offset, start), min(offset + length, end)
+    for section in timeline(document):
+        if section.output >= end:
+            break
+        if isinstance(section, Blend):
+            continue
+        offset, clip = section.output, section.clip
+        left, right = max(offset, start), min(offset + section.length, end)
         if left < right:
             yield Run(clip, left, clip["start"] + left - offset, clip["start"] + right - offset)
-        offset += length
-        if offset >= end:
-            break
 
 
 def locate(document: dict, frame: int) -> Run:
-    result = next(runs(document, frame, frame + 1), None) if frame >= 0 else None
-    if result is None:
-        raise DatasetError("帧号超出时间轴")
-    return result
+    section = span_at(document, frame)
+    if isinstance(section, Blend):
+        raise DatasetError("请在接头设置中调整该合成帧")
+    ordinal = section.start + frame - section.output
+    return Run(section.clip, frame, ordinal, ordinal + 1)
+
+
+def span_at(document: dict, frame: int) -> Run | Blend:
+    for section in timeline(document):
+        if section.output <= frame < section.output + section.length:
+            return section
+    raise DatasetError("帧号超出时间轴")
 
 
 def seam_key(left: dict, right: dict) -> str:
@@ -111,9 +153,32 @@ def seams(document: dict) -> list[dict]:
     for left, right in zip(clips, clips[1:]):
         offset += size(left)
         key = seam_key(left, right)
-        if not natural_join(left, right):
-            result.append({"key": key, "frame": offset, "approved": bool(document["approvals"].get(key))})
+        transition = document.get("smoothing", {}).get(key)
+        count = transition["frames"] if transition and transition["enabled"] else 0
+        natural = natural_join(left, right)
+        result.append({"key": key, "frame": offset, "leftFrame": offset - 1, "rightFrame": offset + count,
+                       "natural": natural, "approved": natural or bool(document["approvals"].get(key)),
+                       "smoothing": transition})
+        offset += count
     return result
+
+
+def cut_pair(document: dict, key: str) -> tuple[dict, dict]:
+    clips = document["clips"]
+    for left, right in zip(clips, clips[1:]):
+        if seam_key(left, right) == key:
+            return left, right
+    raise DatasetError("接头已变化，请重新选择")
+
+
+def blend_endpoints(section: Blend, loaded) -> tuple[Episode, Episode, int, int]:
+    return cut_endpoints(section.left, section.right, loaded)
+
+
+def cut_endpoints(left: dict, right: dict, loaded) -> tuple[Episode, Episode, int, int]:
+    before = loaded[left["dataset"], left["episode"]]
+    after = loaded[right["dataset"], right["episode"]]
+    return before, after, left["end"] - 1, right["start"]
 
 
 def patched(document: dict, clip: dict, ordinal: int, field: str, original):
@@ -220,7 +285,12 @@ class Editing:
         previous_sample = ()
         bounds = []
         has_values = False
-        for run in runs(document, 0, length):
+        for run in timeline(document):
+            if isinstance(run, Blend):
+                if previous_layout is not None and run.output - start >= 3:
+                    result.append({"start": start, "end": run.output})
+                start, previous_layout, previous_sample, bounds = run.output + run.length, None, (), []
+                continue
             episode = loaded[run.clip["dataset"], run.clip["episode"]]
             joints = self.joint_columns(episode)
             columns = [(name, episode.table[name], indices) for name, indices in joints]
@@ -303,6 +373,137 @@ class Editing:
                            "time": float(episode.times[ordinal])}, "task": task,
                 "fields": values, "media": {}}
 
+    def motion(self, document: dict, left: dict, right: dict, loaded) -> dict:
+        before, after, i, j = cut_endpoints(left, right, loaded)
+        a = pose_fields(before.source, self.profile(before.source))
+        b = pose_fields(after.source, self.profile(after.source))
+        if not a or [(pose.name, pose.coordinate) for pose in a] != [(pose.name, pose.coordinate) for pose in b]:
+            raise DatasetError("接头两侧缺少可比较的末端位姿，请在机器人配置的 poses 中指定字段和坐标系")
+        positions, angles = [], []
+        for p, q in zip(a, b, strict=True):
+            if p.field not in before.table.column_names or q.field not in after.table.column_names:
+                raise DatasetError("接头端点的 Parquet 缺少末端位姿字段")
+            xyz0, rot0 = p.read(patched(document, left, i, p.field, before.table[p.field][i].as_py()))
+            xyz1, rot1 = q.read(patched(document, right, j, q.field, after.table[q.field][j].as_py()))
+            distance = math.dist(xyz0, xyz1)
+            if not math.isfinite(distance):
+                raise DatasetError(f"{p.name} 的末端位移超出数值范围")
+            positions.append(distance)
+            if (rot0 is None) != (rot1 is None):
+                raise DatasetError("接头两侧的末端旋转表示不一致")
+            if rot0 is not None and rot1 is not None:
+                angles.append(math.degrees(2 * math.acos(min(1, abs(float(np.dot(rot0, rot1)))))))
+        return {"position": max(positions), "rotation": max(angles) if angles else None,
+                "fps": before.source.fps, "poses": [pose.name for pose in a]}
+
+    def smoothing_info(self, document: dict, key: str) -> dict:
+        left, right = cut_pair(document, key)
+        try:
+            motion = self.motion(document, left, right, self.episodes([left, right]))
+        except DatasetError as exc:
+            return {"motion": None, "reason": str(exc)}
+        return {"motion": motion, "reason": None}
+
+    def set_smoothing(self, document: dict, op: dict) -> None:
+        key = op.get("key")
+        left, right = cut_pair(document, key)
+        enabled, method = op.get("enabled"), op.get("method")
+        if type(enabled) is not bool or method not in ("auto", "fixed"):
+            raise DatasetError("请选择是否启用及插帧方式")
+        limits = settings(op.get("settings"))
+        video = video_mode(op.get("video"))
+        count = frame_count(op.get("frames")) if method == "fixed" else 0
+        if enabled and method == "auto":
+            motion = self.motion(document, left, right, self.episodes([left, right]))
+            count = required_frames(motion, motion["fps"], limits)
+        document.setdefault("smoothing", {})[key] = {"enabled": enabled, "method": method, "frames": count,
+                                                    "video": video, "automatic": False, "settings": limits}
+
+    def auto_smoothing(self, document: dict, limits: dict) -> None:
+        clips = document["clips"]
+        if len(clips) < 2:
+            raise DatasetError("时间轴上还没有拼接点")
+        loaded = self.episodes(clips)
+        smoothing = document.setdefault("smoothing", {})
+        applied, reasons = 0, []
+        for left, right in zip(clips, clips[1:]):
+            key = seam_key(left, right)
+            current = smoothing.get(key)
+            if current and current["enabled"] and not current["automatic"]:
+                continue
+            try:
+                motion = self.motion(document, left, right, loaded)
+                if (motion["position"] <= limits["positionThreshold"]
+                        and (motion["rotation"] or 0) <= limits["rotationThreshold"]):
+                    continue
+                count = required_frames(motion, motion["fps"], limits)
+            except DatasetError as exc:
+                reasons.append(str(exc))
+                continue
+            smoothing[key] = {"enabled": True, "method": "auto", "frames": count, "video": limits["video"],
+                              "automatic": True, "settings": limits}
+            applied += 1
+        if not applied:
+            detail = "。".join(dict.fromkeys(reasons[:3]))
+            raise DatasetError(detail or "没有待处理的接头超过位姿差异阈值")
+
+    def refresh_smoothing(self, document: dict, clip: dict, ordinal: int) -> None:
+        for left, right in zip(document["clips"], document["clips"][1:]):
+            if not ((left["id"] == clip["id"] and ordinal == left["end"] - 1)
+                    or (right["id"] == clip["id"] and ordinal == right["start"])):
+                continue
+            config = document.get("smoothing", {}).get(seam_key(left, right))
+            if config and config["enabled"] and config["method"] == "auto":
+                try:
+                    motion = self.motion(document, left, right, self.episodes([left, right]))
+                    config["frames"] = required_frames(motion, motion["fps"], config["settings"])
+                except DatasetError as exc:
+                    config.update(enabled=False, reason=str(exc))
+
+    def blend_rows(self, document: dict, section: Blend, loaded, names: list[str],
+                   absolute_actions: bool = False) -> Iterator[dict]:
+        before, after, i, j = blend_endpoints(section, loaded)
+        profile = self.profile(before.source)
+        rotations = {}
+        motion_fields = set()
+        try:
+            for pose in pose_fields(before.source, profile):
+                motion_fields.add(pose.field)
+                if pose.xyzw:
+                    rotations.setdefault(pose.field, []).append(pose.xyzw)
+        except DatasetError:
+            pass
+        try:
+            motion_fields.update(name for name, _ in self.joint_columns(before))
+        except DatasetError:
+            pass
+        columns = []
+        for name in names:
+            field = before.table.schema.field(name)
+            scalar = numeric_leaf(field.type)
+            integral = pa.types.is_integer(scalar)
+            floating = pa.types.is_floating(scalar)
+            left = patched(document, section.left, i, name, before.table[name][i].as_py())
+            right = patched(document, section.right, j, name, after.table[name][j].as_py())
+            motion = floating and name.startswith("observation.") or name in motion_fields and (integral or floating)
+            if absolute_actions and name == "action":
+                if (not (integral or floating) or vector(left) is None or vector(right) is None
+                        or np.shape(left) != np.shape(right)):
+                    raise DatasetError("绝对目标插值需要两端形状一致且有效的数值型 action")
+            interpolate = motion or absolute_actions and name == "action"
+            quaternion = profile.get("fields", {}).get(name, {}).get("quaternion_indices")
+            axes = rotations.get(name, [])
+            if interpolate and not axes and quaternion:
+                axes = [component_indices(quaternion, 4, name + ".quaternion_indices")]
+            columns.append((name, left, right, interpolate, integral, axes))
+        for index in range(section.length):
+            t = weight(index, section.length)
+            yield {
+                name: blend_value(left, right, t, integral=integral, rotations=axes)
+                if interpolate else (left if t < 0.5 else right)
+                for name, left, right, interpolate, integral, axes in columns
+            }
+
     def coerce_value(self, episode: Episode, ordinal: int, name: str, flat: list):
         if name not in episode.table.column_names or name in INDEX_FIELDS:
             raise DatasetError("该字段不能修改")
@@ -357,11 +558,7 @@ class Editing:
         return value
 
     def assessment(self, document: dict, key: str) -> dict:
-        pairs = zip(document["clips"], document["clips"][1:])
-        pair = next(((left, right) for left, right in pairs if seam_key(left, right) == key), None)
-        if pair is None:
-            raise DatasetError("接头已变化，请重新选择")
-        left, right = pair
+        left, right = cut_pair(document, key)
         loaded = self.episodes([left, right])
         before = loaded[left["dataset"], left["episode"]]
         after = loaded[right["dataset"], right["episode"]]
@@ -406,6 +603,13 @@ class Editing:
                 key: value for key, value in document["patches"].get(clip["id"], {}).items()
                 if start <= int(key) < end
             }
+            if end == clip["end"]:
+                smoothing = document.get("smoothing", {})
+                prefix = f'{clip["id"]}:{end}:'
+                for key in tuple(smoothing):
+                    if key.startswith(prefix):
+                        suffix = key[len(prefix):]
+                        smoothing[f'{part["id"]}:{end}:{suffix}'] = smoothing.pop(key)
         return part
 
     def command(self, state: dict, op: dict) -> dict:
@@ -437,9 +641,17 @@ class Editing:
             if not 0 <= start <= end <= total(document) or (kind == "delete" and start == end):
                 raise DatasetError("选区超出时间轴或为空")
             output = []
-            offset = 0
-            for clip in clips:
-                tail = offset + size(clip)
+            for section in list(timeline(document)):
+                offset, tail = section.output, section.output + section.length
+                if isinstance(section, Blend):
+                    if kind == "split" and offset < start < tail:
+                        raise DatasetError("请在接头设置中更改平滑插帧数")
+                    if kind == "delete" and offset < end and start < tail:
+                        if start > offset or end < tail:
+                            raise DatasetError("删除选区须包含整段平滑过渡。也可在接头设置中关闭或缩短过渡")
+                        document["smoothing"].pop(section.key)
+                    continue
+                clip = section.clip
                 if tail <= start or offset >= end:
                     output.append(clip)
                 else:
@@ -447,7 +659,6 @@ class Editing:
                         output.append(self._part(document, clip, clip["start"], clip["start"] + start - offset, False))
                     if tail > end:
                         output.append(self._part(document, clip, clip["start"] + end - offset, clip["end"], offset < start))
-                offset = tail
             document["clips"] = output
         elif kind in ("trim", "move", "remove"):
             index = next((i for i, clip in enumerate(clips) if clip["id"] == op.get("clip")), None)
@@ -486,6 +697,7 @@ class Editing:
             if run.start in (clip["start"], clip["end"] - 1):
                 document["approvals"] = {key: value for key, value in document["approvals"].items()
                                          if clip["id"] not in key.split(":")}
+                self.refresh_smoothing(document, clip, run.start)
         elif kind == "join":
             key = op.get("key")
             result = self.assessment(document, key)
@@ -495,12 +707,18 @@ class Editing:
                 document["approvals"][key] = True
             else:
                 document["approvals"].pop(key, None)
+        elif kind == "setSmoothing":
+            self.set_smoothing(document, op)
+        elif kind == "autoSmoothing":
+            self.auto_smoothing(document, settings(op.get("settings")))
         else:
             raise DatasetError("未知的编辑操作")
         keys = {clip["id"] for clip in document["clips"]}
         document["patches"] = {key: value for key, value in document["patches"].items() if key in keys and value}
         valid_seams = {entry["key"] for entry in seams(document)}
         document["approvals"] = {key: value for key, value in document["approvals"].items() if key in valid_seams}
+        if "smoothing" in document:
+            document["smoothing"] = {key: value for key, value in document["smoothing"].items() if key in valid_seams}
         return document
 
 
@@ -524,7 +742,9 @@ class Projects:
         document = json.loads(row["document"])
         return {"id": row["id"], "dataset": row["dataset_id"], "episode": row["episode"],
                 "revision": row["revision"], "head": row["head"], "document": document,
-                "length": total(document), "undo": row["head"] > 0, "redo": bool(row["has_redo"]), "seams": seams(document)}
+                "length": total(document), "undo": row["head"] > 0, "redo": bool(row["has_redo"]), "seams": seams(document),
+                "clipStarts": {section.clip["id"]: section.output
+                               for section in timeline(document) if isinstance(section, Run)}}
 
     def open(self, dataset: str, episode: int) -> dict:
         project = digest(dataset, episode)

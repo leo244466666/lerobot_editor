@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 from .formats import DatasetError, Episode, MediaRef, inside
+from .smoothing import weight
 
 
 @dataclass
@@ -29,6 +30,12 @@ def depth_feature(feature: dict) -> bool:
     info = feature.get("info") or {}
     return bool(feature.get("is_depth") or info.get("video.is_depth_map") or info.get("is_depth_map")
                 or info.get("depth_unit") or info.get("depth_min") is not None)
+
+
+def blend_video_mode(feature: dict, mode: str) -> str:
+    if depth_feature(feature) and mode in ("crossfade", "morph"):
+        return "hold_nearest"
+    return mode
 
 
 def embedded_image(episode: Episode, feature: str, ordinal: int) -> dict:
@@ -151,6 +158,60 @@ def samples(episode: Episode, channel: str, start: int, end: int) -> Iterator[Sa
             yield Sample(ordinal, image)
         except (DatasetError, OSError, ValueError) as exc:
             yield Sample(ordinal, None, kind="decode", message=f"图像无法解码：{exc}")
+
+
+def blend_samples(before: Episode, after: Episode, left: int, right: int, channel: str, count: int,
+                  mode: str, indices: range | None = None) -> Iterator[Sample]:
+    mode = blend_video_mode(before.source.info["features"][channel], mode)
+    indices = range(count) if indices is None else indices
+    a = None if mode == "hold_right" else next(samples(before, channel, left, left + 1))
+    b = None if mode == "hold_left" else next(samples(after, channel, right, right + 1))
+    failure = next((item for item in (a, b) if item is not None and item.image is None), None)
+    if failure is not None:
+        yield from (Sample(index, None, kind=failure.kind or "missing",
+                           message=f"过渡端点画面无法读取：{failure.message or channel}") for index in indices)
+        return
+
+    if a is None or b is None or mode == "hold_nearest":
+        for index in indices:
+            selected = (a if b is None or (a is not None and weight(index, count) < 0.5) else b)
+            yield Sample(index, selected.image)
+        return
+
+    def rgb(image) -> np.ndarray:
+        return image.to_ndarray(format="rgb24") if isinstance(image, av.VideoFrame) else np.asarray(image.convert("RGB"))
+
+    pixels0, pixels1 = rgb(a.image), rgb(b.image)
+    if pixels0.shape != pixels1.shape:
+        yield from (Sample(index, None, kind="display", message="过渡两端的相机分辨率不同") for index in indices)
+        return
+    if mode == "morph":
+        try:
+            import cv2
+        except ImportError as exc:
+            raise DatasetError("平滑变形需要 OpenCV，请重新安装工作台 Python 依赖") from exc
+        gray0, gray1 = (cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY) for pixels in (pixels0, pixels1))
+        forward, backward = (
+            cv2.calcOpticalFlowFarneback(src, dst, None, 0.5, 3, 15, 3, 5, 1.1, 0)
+            for src, dst in ((gray0, gray1), (gray1, gray0))
+        )
+        y, x = np.indices(pixels0.shape[:2], dtype=np.float32)
+        grid = np.stack([x, y], axis=-1)
+    image_mode = isinstance(a.image, Image.Image)
+    for index in indices:
+        t = weight(index, count)
+        if mode == "morph":
+            flow0 = grid - (1 - t) * t * forward + t * t * backward
+            flow1 = grid + (1 - t) ** 2 * forward - t * (1 - t) * backward
+            warped0, warped1 = (
+                cv2.remap(pixels, flow.astype(np.float32), None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                for pixels, flow in ((pixels0, flow0), (pixels1, flow1))
+            )
+        else:
+            warped0, warped1 = pixels0, pixels1
+        mixed = np.rint((1 - t) * warped0 + t * warped1).astype(np.uint8)
+        image = Image.fromarray(mixed) if image_mode else av.VideoFrame.from_ndarray(mixed, format="rgb24")
+        yield Sample(index, image)
 
 
 def preview_image(sample: Sample, depth: bool) -> Image.Image:

@@ -20,9 +20,9 @@ import rerun.blueprint as rrb
 from PIL import Image, ImageOps
 
 from .export import VideoWriter
-from .formats import DatasetError, Episode, digest, dimensions, image_keys, video_keys
-from .media import depth_feature, issue_runs, preview_bytes, preview_image, preview_jpeg, samples
-from .projects import Conflict, Editing, locate, runs, total
+from .formats import DatasetError, Episode, digest, dimensions, encode_value, image_keys, video_keys
+from .media import blend_samples, depth_feature, issue_runs, preview_bytes, preview_image, preview_jpeg, samples
+from .projects import Blend, Conflict, Editing, Run, blend_endpoints, span_at, timeline
 
 TIMELINE = "edit_frame"
 JOINT_ANGLES = "/observation/joint_angles"
@@ -83,10 +83,10 @@ class Previews:
         if project["revision"] != revision:
             raise Conflict("工程版本已变化")
         document = self.document(project, view)
-        length = total(document)
+        sections = list(timeline(document))
+        length = sum(section.length for section in sections)
         if not length:
             raise DatasetError("时间轴为空")
-        sections = list(runs(document, 0, length))
         loaded = self.editing.episodes(document["clips"])
         base = next(iter(loaded.values()))
         cameras = video_keys(base.source.info) + image_keys(base.source.info)
@@ -94,14 +94,18 @@ class Previews:
         field_specs = self.editing.field_specs(base)
         frames = []
         for section in sections:
-            episode = loaded[section.clip["dataset"], section.clip["episode"]]
-            for ordinal in range(section.start, section.end):
-                frames.append(self.editing.frame(document, section, episode, ordinal, field_specs))
+            if isinstance(section, Blend):
+                frames.extend(self._blend_frames(document, section, loaded, field_specs))
+            else:
+                episode = loaded[section.clip["dataset"], section.clip["episode"]]
+                for ordinal in range(section.start, section.end):
+                    frames.append(self.editing.frame(document, section, episode, ordinal, field_specs))
         curves, joint_message = self._joint_curves(base, frames)
         layout = [(clip["dataset"], clip["episode"], clip["start"], clip["end"], clip["stamp"])
                   for clip in document["clips"]]
         curve_signature = [(curve.path, curve.label, sha256(curve.values.tobytes()).hexdigest()) for curve in curves]
-        key = digest("observation-v2", project["id"], layout, compressed, curve_signature, joint_message)
+        transitions = [(section.key, section.length, section.video) for section in sections if isinstance(section, Blend)]
+        key = digest("observation-v3", project["id"], layout, transitions, compressed, curve_signature, joint_message)
         metadata, output, thumbnail = (self.cache / f"{key}.{ext}" for ext in ("json", "rrd", "jpg"))
         lock = self.locks[int(key[:4], 16) % len(self.locks)]
         with lock:
@@ -117,6 +121,20 @@ class Previews:
         return {"key": key, "url": f"/api/recordings/{key}.rrd", "timeline": TIMELINE, "view": view,
                 "revision": revision, "length": length, "fps": base.source.fps, "fields": field_specs,
                 "cameras": cameras, "frames": frames, "filmstrip": cached["filmstrip"], "hasIssues": cached["hasIssues"]}
+
+    def _blend_frames(self, document: dict, section: Blend, loaded, specs: list[dict]):
+        before, after, left, right = blend_endpoints(section, loaded)
+        a = self.editing.frame(document, Run(section.left, section.output - 1, left, left + 1), before, left, [])
+        b = self.editing.frame(document, Run(section.right, section.output + section.length, right, right + 1),
+                               after, right, [])
+        names = [spec["name"] for spec in specs]
+        for index, values in enumerate(self.editing.blend_rows(document, section, loaded, names)):
+            yield {"frame": section.output + index, "clip": section.left["id"], "source": a["source"],
+                   "task": a["task"], "media": {},
+                   "synthetic": {"key": section.key, "index": index, "count": section.length, "video": section.video,
+                                 "left": a["source"], "right": b["source"]},
+                   "fields": {name: {"raw": None, "value": encode_value(value), "changed": False}
+                              for name, value in values.items()}}
 
     def _joint_curves(self, episode: Episode, frames: list[dict]) -> tuple[list[JointCurve], str]:
         try:
@@ -249,13 +267,20 @@ class Previews:
         has_issues = False
         try:
             for section in sections:
-                episode = loaded[section.clip["dataset"], section.clip["episode"]]
-                ref = episode.spec.videos.get(name)
+                synthetic = isinstance(section, Blend)
+                if isinstance(section, Blend):
+                    episode, after, left, right = blend_endpoints(section, loaded)
+                    stream = blend_samples(episode, after, left, right, name, section.length, section.video)
+                    ref, start = None, 0
+                else:
+                    episode = loaded[section.clip["dataset"], section.clip["episode"]]
+                    stream = samples(episode, name, section.start, section.end)
+                    ref, start = episode.spec.videos.get(name), section.start
                 file = ref.file if ref else None
                 errors = []
                 depth = depth_feature(episode.source.info["features"][name])
-                for match in samples(episode, name, section.start, section.end):
-                    frame = section.output + match.ordinal - section.start
+                for match in stream:
+                    frame = section.output + match.ordinal - start
                     image = None
                     if match.image is not None:
                         try:
@@ -280,14 +305,15 @@ class Previews:
                     alignments[frame][name] = {
                         "file": file, "time": match.time, "pts": str(match.pts) if match.pts is not None else None,
                         "timeBase": str(match.time_base) if match.time_base is not None else None,
-                        "status": match.kind or "ok", "message": match.message,
+                        "status": match.kind or ("synthetic" if synthetic else "ok"), "message": match.message,
                         "deltaMs": 1000 * (match.time - float(episode.times[match.ordinal]) - ref.start)
                         if match.time is not None and ref is not None else None,
                     }
                 if errors:
                     has_issues = True
-                    self.editing.catalog.record_issues(episode.source.id, episode.spec.index, episode.stamp,
-                                                       issue_runs(errors, name, file))
+                    if not synthetic:
+                        self.editing.catalog.record_issues(episode.source.id, episode.spec.index, episode.stamp,
+                                                           issue_runs(errors, name, file))
         finally:
             if movie is not None:
                 movie.close()
@@ -305,12 +331,20 @@ class Previews:
     def still(self, project: dict, revision: int, frame: int, channel: str) -> bytes:
         if project["revision"] != revision:
             raise Conflict("工程版本已变化")
-        selection = locate(project["document"], frame)
-        clip = selection.clip
-        episode = self.editing.episodes([clip])[clip["dataset"], clip["episode"]]
+        selection = span_at(project["document"], frame)
+        clips = [selection.left, selection.right] if isinstance(selection, Blend) else [selection.clip]
+        loaded = self.editing.episodes(clips)
+        episode = next(iter(loaded.values()))
         if channel not in video_keys(episode.source.info) + image_keys(episode.source.info):
             raise DatasetError("找不到该相机")
-        match = next(samples(episode, channel, selection.start, selection.end))
+        if isinstance(selection, Blend):
+            before, after, left, right = blend_endpoints(selection, loaded)
+            index = frame - selection.output
+            match = next(blend_samples(before, after, left, right, channel, selection.length, selection.video,
+                                       range(index, index + 1)))
+        else:
+            ordinal = selection.start + frame - selection.output
+            match = next(samples(episode, channel, ordinal, ordinal + 1))
         if match.image is None:
             raise DatasetError(match.message or "该画面无法解码")
         return preview_bytes(match, depth_feature(episode.source.info["features"][channel]))

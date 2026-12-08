@@ -6,11 +6,12 @@ import { ExportDialog, InsertDialog, IssuesDialog, SeamDialog, StationaryDialog,
 import { Inspector } from "./Inspector";
 import { RerunPanel } from "./RerunPanel";
 import type { RerunControls } from "./RerunPanel";
+import { readSmoothingSettings, SmoothingDialog, SmoothingSettingsDialog, storeSmoothingSettings } from "./Smoothing";
 import { Timeline } from "./Timeline";
 import type { Lane } from "./Timeline";
 import type {
   Configuration, Dataset, Edit, EpisodeSummary, ExportJob, ExportOptions, Frame, FrameRange, Project, Recording,
-  Seam, StationaryScan, ViewMode,
+  Seam, SmoothingSettings, StationaryScan, ViewMode,
 } from "./types";
 
 export interface InsertRequest { episode: EpisodeSummary; before?: string }
@@ -46,16 +47,21 @@ function storedTolerance() {
 }
 
 function projectFrame(project: Project, previous: Frame | null, fallback: number): number {
-  let start = 0;
+  const synthetic = previous?.synthetic;
+  if (synthetic) {
+    const cut = project.seams.find((item) => item.key === synthetic.key);
+    if (cut) return cut.smoothing?.enabled
+      ? cut.frame + Math.min(synthetic.index, cut.smoothing.frames - 1) : cut.leftFrame;
+    previous = null;
+  }
   let sourceMatch: number | undefined;
   for (const clip of project.document.clips) {
     if (previous && clip.dataset === previous.source.dataset && clip.episode === previous.source.episode &&
         clip.start <= previous.source.ordinal && previous.source.ordinal < clip.end) {
-      const next = start + previous.source.ordinal - clip.start;
+      const next = project.clipStarts[clip.id] + previous.source.ordinal - clip.start;
       if (clip.id === previous.clip) return next;
       sourceMatch ??= next;
     }
-    start += clip.end - clip.start;
   }
   return Math.max(0, Math.min(project.length - 1, sourceMatch ?? fallback));
 }
@@ -72,6 +78,11 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
   const [selected, setSelected] = useState<string | null>(null);
   const [issues, setIssues] = useState<EpisodeSummary | null>(null);
   const [seam, setSeam] = useState<Seam | null>(null);
+  const [cutKey, setCutKey] = useState<string | null>(null);
+  const [smoothingSettings, setSmoothingSettings] = useState(false);
+  const [smoothing, setSmoothing] = useState(readSmoothingSettings);
+  const [smoothingBusy, setSmoothingBusy] = useState(false);
+  const [smoothingStatus, setSmoothingStatus] = useState("");
   const [stationary, setStationary] = useState<StationaryScan | null>(null);
   const [stationaryTarget, setStationaryTarget] = useState<FrameRange | null>(null);
   const [detectingStationary, setDetectingStationary] = useState(false);
@@ -256,6 +267,7 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     changing.current = true;
     setMutating(true);
     setFailure("");
+    setSmoothingStatus("");
     if (playingRef.current) void seek(target.current);
     const previous = displayRef.current?.frame ?? null;
     try {
@@ -319,6 +331,7 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     const removed = updated ? project.length - updated.length : 0;
     setStationary((current) => {
       if (current?.revision !== project.revision) return current;
+      if (updated && removed !== range.end - range.start - 2) return null;
       const ranges = current.ranges.filter((item) => item.start !== range.start).map((item) =>
         removed > 0 && item.start >= range.end ? { start: item.start - removed, end: item.end - removed } : item);
       return { ...current, revision: updated?.revision ?? current.revision, ranges };
@@ -332,6 +345,26 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     void apply({ kind: "delete", start: range.start + 1, end: range.end - 1 }, {
       onSaved: (updated) => finishStationaryRange(range, updated), onError: setStationaryFailure,
     });
+  }
+
+  function saveSmoothingSettings(value: SmoothingSettings) {
+    setSmoothing(value);
+    storeSmoothingSettings(value);
+    setSmoothingSettings(false);
+  }
+
+  async function autoSmoothing() {
+    if (changing.current || view !== "edited") return;
+    setSmoothingBusy(true);
+    setSmoothingStatus("");
+    try {
+      await apply({ kind: "autoSmoothing", settings: smoothing }, { onSaved: (updated) => {
+        const active = updated.seams.filter((item) => item.smoothing?.enabled).length;
+        setSmoothingStatus(active + " 处接头已启用平滑");
+      } });
+    } finally {
+      if (mounted.current) setSmoothingBusy(false);
+    }
   }
 
   useEffect(() => {
@@ -355,7 +388,10 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
       } else if (view === "edited") {
         const frame = target.current;
         if (shortcut === "x" && !event.metaKey && !event.ctrlKey) {
-          event.preventDefault(); void apply({ kind: "split", frame });
+          event.preventDefault();
+          if (!project.seams.some((item) => item.frame <= frame && frame < item.rightFrame)) {
+            void apply({ kind: "split", frame });
+          }
         } else if (event.key === "Delete" || event.key === "Backspace") {
           if (selection || selected) event.preventDefault();
           if (selection) void apply({ kind: "delete", ...selection });
@@ -405,6 +441,8 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
 
   const shown = display?.recording;
   const recording = shown?.revision === project.revision && shown.view === view ? shown : undefined;
+  const cut = project.seams.find((item) => item.key === cutKey);
+  const checking = project.seams.find((item) => item.key === seam?.key);
   const media = recording?.cameras ?? [...dataset.videoKeys, ...dataset.imageKeys];
   const lanes: Lane[] = [];
   if (media.length) lanes.push({ label: "相机 " + media.length, type: "video" });
@@ -442,32 +480,47 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
           stationaryRanges={activeStationary?.ranges ?? null} detectingStationary={detectingStationary}
           stationaryFailure={stationaryTarget ? "" : stationaryFailure} onDetectStationary={() => void detectStationary()}
           onStationarySettings={() => setStationarySettings(true)}
+          smoothingBusy={smoothingBusy} smoothingStatus={smoothingStatus}
+          onAutoSmoothing={() => void autoSmoothing()} onSmoothingSettings={() => setSmoothingSettings(true)}
           lanes={lanes} busy={mutating} onSelectClip={setSelected} onSelectRange={setSelection}
           onSeek={(frame) => void seek(frame)} onPlay={togglePlay} onEdit={(operation) => void apply(operation)}
           onInsert={(source, before) => { void seek(target.current); setView("edited"); onInsert({ episode: source, before }); }}
-          onSeam={(item) => { void seek(target.current); setSeam(item); }}
+          onSeam={(item) => { void seek(item.leftFrame); setCutKey(item.key); }}
           onStationaryRange={(range) => { setStationaryFailure(""); void seek(range.start); setStationaryTarget(range); }} />
       </div>
       <Inspector frame={recording ? display?.frame ?? null : null} fields={recording?.fields ?? []} waiting={seeking}
-        readOnly={view === "source" || playing || seeking || mutating || recording?.revision !== project.revision}
+        readOnly={view === "source" || playing || seeking || mutating || Boolean(display?.frame.synthetic) ||
+          recording?.revision !== project.revision}
         onEdit={(operation) => void apply(operation)} onIssues={() => {
           const source = display?.frame.source;
           if (source) setIssues({ dataset: source.dataset, index: source.episode, length: 0, tasks: [], issues: [], decodeIssue: true });
         }} />
     </div>
     <div className="editor-status"><span>{mutating ? "正在保存修订" : "工程已保存"} · 修订 {project.revision}</span>
-      <span>{project.seams.filter((item) => !item.approved).length} 处接头将在导出时拆段</span>
+      <span>{project.seams.filter((item) => !item.approved && !item.smoothing?.enabled).length} 处接头待确认</span>
       <button type="button" className="text-button" onClick={() => setIssues(episode)}>查看源数据异常</button>
     </div>
     {issues && <IssuesDialog episode={issues} close={() => setIssues(null)} />}
     {stationarySettings && <StationarySettingsDialog tolerance={stationaryTolerance}
       close={() => setStationarySettings(false)} save={saveStationaryTolerance} />}
+    {smoothingSettings && <SmoothingSettingsDialog initial={smoothing}
+      close={() => setSmoothingSettings(false)} save={saveSmoothingSettings} />}
+    {cut && <SmoothingDialog key={cut.key + ":" + project.revision} project={project} seam={cut} defaults={smoothing}
+      close={() => setCutKey(null)} inspect={() => { setCutKey(null); setSeam(cut); }}
+      save={(draft, onError) => apply({ kind: "setSmoothing", key: cut.key, ...draft }, {
+        onError, onSaved: (updated) => {
+          const transition = updated.seams.find((item) => item.key === cut.key);
+          if (transition?.smoothing?.enabled) target.current = transition.frame;
+          setSmoothingStatus("");
+          setCutKey(null);
+        },
+      })} />}
     {stationaryTarget && activeStationary && <StationaryDialog range={stationaryTarget} tolerance={activeStationary.tolerance}
       busy={mutating} failure={stationaryFailure}
       close={() => { if (!changing.current) { setStationaryTarget(null); setStationaryFailure(""); } }}
       dismiss={() => finishStationaryRange(stationaryTarget)} confirm={() => removeStationary(stationaryTarget)} />}
-    {seam && <SeamDialog project={project} seam={seam} cameras={media} close={() => setSeam(null)} decide={async (yes) => {
-      const ok = await apply({ kind: "join", key: seam.key, approved: yes }); if (ok) setSeam(null); return ok;
+    {checking && <SeamDialog project={project} seam={checking} cameras={media} close={() => setSeam(null)} decide={async (yes) => {
+      const ok = await apply({ kind: "join", key: checking.key, approved: yes }); if (ok) setSeam(null); return ok;
     }} />}
     {insertion && <InsertDialog key={insertion.episode.dataset + ":" + insertion.episode.index}
       episode={insertion.episode} close={() => onInsert(null)} submit={async (start, end) => {
@@ -477,7 +530,8 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
         if (ok) onInsert(null);
         return ok;
       }} />}
-    {exporting && <ExportDialog config={config} project={project} defaultVersion={dataset.version === "v3.0" ? "v3.0" : "v2.1"}
+    {exporting && <ExportDialog config={config} project={project} fields={recording?.fields ?? []}
+      defaultVersion={dataset.version === "v3.0" ? "v3.0" : "v2.1"}
       close={() => setExporting(false)} submit={submitExport} jobs={jobs} cancel={(job) => void cancelJob(job)} />}
   </main>;
 }

@@ -173,7 +173,7 @@ small { font-size: 11px; }
   padding: 4px 7px; border-bottom: 1px solid var(--line); }
 .timeline-stationary-controls .button { min-height: 27px; padding: 3px 8px; }
 .timeline-stationary-controls .inline-error { flex: 1 1 160px; }
-.stationary-tools { display: flex; align-items: center; gap: 3px; }
+.timeline-tool-group { display: flex; align-items: center; gap: 3px; }
 .timeline-toolbar { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; justify-content: space-between;
   min-height: 40px; padding: 4px 7px;
   border-bottom: 1px solid var(--line); }
@@ -238,6 +238,9 @@ small { font-size: 11px; }
 .seam-mark { position: absolute; z-index: 5; top: 27px; transform: translateX(-50%); width: 16px; height: 16px; padding: 0;
   display: grid; place-items: center; border: 1px solid #75573b; border-radius: 3px; background: #322921; color: var(--amber); }
 .seam-mark.approved { border-color: #3b695f; color: var(--accent); background: #233a37; }
+.seam-mark.smoothing-active { top: 30px; height: 26px; transform: none; display: flex; justify-content: center;
+  gap: 4px; border-color: #a58aea; color: #f4ebff; background: #554276; }
+.seam-mark.smoothing-active span { font-size: 10px; white-space: nowrap; }
 
 .inspector { min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--line); }
 .inspector-empty { padding: 13px; color: var(--muted); }

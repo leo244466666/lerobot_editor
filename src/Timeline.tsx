@@ -2,8 +2,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, PointerEvent } from "react";
 import {
-  Flag, Link2, LoaderCircle, Maximize2, Pause, Play, Redo2, ScanLine, Scissors, Settings, SkipBack, SkipForward,
-  Trash2, Undo2, ZoomIn, ZoomOut,
+  LoaderCircle, Maximize2, Pause, Play, Redo2, ScanLine, Scissors, Settings, SkipBack, SkipForward,
+  Spline, Trash2, Undo2, WandSparkles, ZoomIn, ZoomOut,
 } from "lucide-react";
 import { timecode } from "./api";
 import { EPISODE_MIME } from "./Catalog";
@@ -27,6 +27,8 @@ interface Props {
   stationaryRanges: FrameRange[] | null;
   detectingStationary: boolean;
   stationaryFailure: string;
+  smoothingStatus: string;
+  smoothingBusy: boolean;
   onSelectClip: (id: string | null) => void;
   onSelectRange: (range: FrameRange | null) => void;
   onSeek: (frame: number) => void;
@@ -37,6 +39,8 @@ interface Props {
   onDetectStationary: () => void;
   onStationarySettings: () => void;
   onStationaryRange: (range: FrameRange) => void;
+  onAutoSmoothing: () => void;
+  onSmoothingSettings: () => void;
 }
 
 interface PositionedClip { clip: Clip; index: number; offset: number; length: number }
@@ -61,12 +65,11 @@ export function Timeline(props: Props) {
   const width = viewport * Math.pow(maximumWidth / viewport, zoom / 100);
   const scale = width / Math.max(1, length);
   const clips: PositionedClip[] = [];
-  let offset = 0;
   for (const [index, clip] of project.document.clips.entries()) {
     const size = clip.end - clip.start;
-    clips.push({ clip, index, offset, length: size });
-    offset += size;
+    clips.push({ clip, index, offset: project.clipStarts[clip.id], length: size });
   }
+  const inTransition = project.seams.some((seam) => seam.frame <= frame && frame < seam.rightFrame);
 
   useEffect(() => {
     if (!scrollBox.current) return;
@@ -228,7 +231,7 @@ export function Timeline(props: Props) {
   const playhead = gesture?.kind === "scrub" ? gesture.frame : frame;
   return <section className="timeline panel" aria-label="剪辑时间轴">
     <div className="timeline-stationary-controls">
-      <div className="stationary-tools">
+      <div className="timeline-tool-group">
         <button type="button" className="button" disabled={!editable || length < 3 || props.detectingStationary}
           title={view === "source" ? "在剪辑预览中检测静帧" : "查找连续至少三帧关节角波动在容差内的区间"}
           onClick={props.onDetectStationary}>
@@ -242,6 +245,15 @@ export function Timeline(props: Props) {
         : <small className="muted" role="status">{props.detectingStationary ? "正在检测静帧"
           : stationaryRanges?.length ? `${stationaryRanges.length} 段待处理`
           : stationaryRanges ? "没有待处理的静帧" : ""}</small>}
+      <div className="timeline-tool-group">
+        <button type="button" className="button" disabled={!editable || !project.seams.length}
+          onClick={props.onAutoSmoothing}>
+          {props.smoothingBusy ? <LoaderCircle size={14} className="spin" /> : <WandSparkles size={14} />}一键自动平滑
+        </button>
+        <button type="button" className="icon-button" disabled={!editable} onClick={props.onSmoothingSettings}
+          title="自动平滑设置" aria-label="自动平滑设置"><Settings size={15} /></button>
+      </div>
+      {props.smoothingStatus && <small className="muted" role="status">{props.smoothingStatus}</small>}
     </div>
     <div className="timeline-toolbar">
       <div className="timeline-actions">
@@ -257,7 +269,7 @@ export function Timeline(props: Props) {
         <button type="button" className="icon-button text-icon" disabled={!editable || !length} title="设出点（O）"
           onClick={() => setInOrOut("end")}>O</button>
         <button type="button" className="icon-button" title="切开（X）" aria-label="在播放头切开"
-          disabled={!editable || frame === 0 || frame >= length}
+          disabled={!editable || frame === 0 || frame >= length || inTransition}
           onClick={() => props.onEdit({ kind: "split", frame })}><Scissors size={16} /></button>
         <button type="button" className="icon-button" title="删除选区（Delete）" aria-label="删除选区或片段"
           disabled={!editable || (!selection && !selected)} onClick={cut}><Trash2 size={16} /></button>
@@ -345,12 +357,19 @@ export function Timeline(props: Props) {
           </div>)}
           {view === "edited" && draftRange && <div className="range-highlight"
             style={{ left: draftRange.start * scale, width: (draftRange.end - draftRange.start) * scale }} />}
-          {view === "edited" && project.seams.filter((seam) => seam.frame * scale > scroll - 20 &&
-            seam.frame * scale < scroll + viewport + 20).map((seam) => <button type="button"
-            title={seam.approved ? "查看已确认的接头" : "查看待处理的接头"}
-            aria-label={"查看帧 " + seam.frame + " 的接头"} key={seam.key}
-            className={"seam-mark " + (seam.approved ? "approved" : "")} style={{ left: seam.frame * scale }}
-            onClick={() => props.onSeam(seam)}>{seam.approved ? <Link2 size={11} /> : <Flag size={11} />}</button>)}
+          {view === "edited" && project.seams.filter((seam) => seam.rightFrame * scale > scroll - 20 &&
+            seam.frame * scale < scroll + viewport + 20).map((seam) => {
+            const active = Boolean(seam.smoothing?.enabled);
+            const size = (seam.rightFrame - seam.frame) * scale;
+            const label = active ? "平滑过渡 · " + seam.smoothing?.frames + " 帧" : "接头平滑设置";
+            return <button type="button" key={seam.key} title={label} aria-label={label + " · 帧 " + seam.frame}
+              disabled={!editable}
+              className={"seam-mark" + (active ? " smoothing-active" : seam.approved ? " approved" : "")}
+              style={{ left: seam.frame * scale, width: active ? Math.max(18, size) : undefined }}
+              onClick={() => props.onSeam(seam)}>
+              <Spline size={12} />{active && size >= 55 && <span>{seam.smoothing?.frames} 帧</span>}
+            </button>;
+          })}
           {length > 0 && <div className="playhead" style={{ left: playhead * scale }}><i /></div>}
         </div>
       </div>

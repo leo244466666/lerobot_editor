@@ -42,6 +42,8 @@ class ExportRequest(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     version: Version | None = None
     training: Literal["mask", "standard"] = "mask"
+    smoothing_actions: Literal["absolute", "next_state", "delta_state", "mask"] | None = None
+    smoothing_state_field: str = Field("observation.state", min_length=1, max_length=256)
     history_offsets: list[int] = Field(default_factory=lambda: [0], min_length=1, max_length=4096)
     action_offsets: list[int] = Field(default_factory=lambda: [0], min_length=1, max_length=4096)
 
@@ -171,6 +173,13 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
             raise Conflict("工程版本已变化")
         return editing.assessment(state["document"], key)
 
+    @app.get("/api/projects/{project}/seams/{key}/smoothing")
+    def smoothing_info(project: str, key: str, rev: int = Query(ge=0)):
+        state = projects.get(project)
+        if state["revision"] != rev:
+            raise Conflict("工程版本已变化")
+        return editing.smoothing_info(state["document"], key)
+
     @app.get("/api/projects/{project}/frames/{frame}/image")
     def still(project: str, frame: int, rev: int = Query(ge=0), channel: str = Query(min_length=1)):
         contents = previews.still(projects.get(project), rev, frame, channel)
@@ -196,6 +205,10 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
         state = projects.get(project)
         if state["revision"] != request.revision:
             raise Conflict("工程版本已变化，请重新打开导出窗口")
+        if request.smoothing_actions is None and any(
+            cut["smoothing"] and cut["smoothing"]["enabled"] for cut in state["seams"]
+        ):
+            raise DatasetError("含合成帧的工程须选择导出动作语义")
         data = request.model_dump()
         if data["version"] is None:
             data["version"] = catalog.dataset(state["dataset"])["version"]
