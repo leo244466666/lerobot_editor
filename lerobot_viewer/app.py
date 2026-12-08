@@ -16,6 +16,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .catalog import Catalog, Database, Missing
 from .export import ExportJobs
 from .formats import DatasetError
+from .media import optical_flow_available
 from .preview import Previews
 from .projects import Conflict, Editing, Projects
 
@@ -92,7 +93,7 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
         initial_root = catalog.root_info(catalog.initial_root) if catalog.initial_root else None
         return {"initialRoot": initial_root,
                 "workspace": str(catalog.workspace), "exportDir": str(export_dir),
-                "officialReaders": sorted(official_readers)}
+                "officialReaders": sorted(official_readers), "opticalFlow": optical_flow_available()}
 
     @app.get("/api/workspace/folders")
     def workspace_folders(parent: str = "", offset: int = Query(0, ge=0),

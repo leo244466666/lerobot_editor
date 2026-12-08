@@ -80,7 +80,7 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
   const [seam, setSeam] = useState<Seam | null>(null);
   const [cutKey, setCutKey] = useState<string | null>(null);
   const [smoothingSettings, setSmoothingSettings] = useState(false);
-  const [smoothing, setSmoothing] = useState(readSmoothingSettings);
+  const [smoothing, setSmoothing] = useState(() => readSmoothingSettings(config.opticalFlow));
   const [smoothingBusy, setSmoothingBusy] = useState(false);
   const [smoothingStatus, setSmoothingStatus] = useState("");
   const [stationary, setStationary] = useState<StationaryScan | null>(null);
@@ -503,9 +503,10 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
     {issues && <IssuesDialog episode={issues} close={() => setIssues(null)} />}
     {stationarySettings && <StationarySettingsDialog tolerance={stationaryTolerance}
       close={() => setStationarySettings(false)} save={saveStationaryTolerance} />}
-    {smoothingSettings && <SmoothingSettingsDialog initial={smoothing}
+    {smoothingSettings && <SmoothingSettingsDialog initial={smoothing} opticalFlow={config.opticalFlow}
       close={() => setSmoothingSettings(false)} save={saveSmoothingSettings} />}
     {cut && <SmoothingDialog key={cut.key + ":" + project.revision} project={project} seam={cut} defaults={smoothing}
+      opticalFlow={config.opticalFlow}
       close={() => setCutKey(null)} inspect={() => { setCutKey(null); setSeam(cut); }}
       save={(draft, onError) => apply({ kind: "setSmoothing", key: cut.key, ...draft }, {
         onError, onSaved: (updated) => {

@@ -21,7 +21,7 @@ from PIL import Image, ImageOps
 
 from .export import VideoWriter
 from .formats import DatasetError, Episode, digest, dimensions, encode_value, image_keys, video_keys
-from .media import blend_samples, depth_feature, issue_runs, preview_bytes, preview_image, preview_jpeg, samples
+from .media import blend_samples, depth_feature, issue_runs, load_opencv, preview_bytes, preview_image, preview_jpeg, samples
 from .projects import Blend, Conflict, Editing, Run, blend_endpoints, span_at, timeline
 
 TIMELINE = "edit_frame"
@@ -105,7 +105,13 @@ class Previews:
                   for clip in document["clips"]]
         curve_signature = [(curve.path, curve.label, sha256(curve.values.tobytes()).hexdigest()) for curve in curves]
         transitions = [(section.key, section.length, section.video) for section in sections if isinstance(section, Blend)]
-        key = digest("observation-v3", project["id"], layout, transitions, compressed, curve_signature, joint_message)
+        signature = ["observation-v3", project["id"], layout, transitions, compressed, curve_signature, joint_message]
+        if any(mode == "morph" for _, _, mode in transitions) and any(
+            not depth_feature(base.source.info["features"][name]) for name in cameras
+        ):
+            # OpenCV 5 changed interpolation in remap, so reuse only matching morph renders.
+            signature.append(load_opencv().__version__)
+        key = digest(*signature)
         metadata, output, thumbnail = (self.cache / f"{key}.{ext}" for ext in ("json", "rrd", "jpg"))
         lock = self.locks[int(key[:4], 16) % len(self.locks)]
         with lock:

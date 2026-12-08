@@ -38,6 +38,35 @@ def blend_video_mode(feature: dict, mode: str) -> str:
     return mode
 
 
+def load_opencv():
+    install_help = (
+        "光流变形需要可用的 OpenCV 4.10+（4.x）或 5.x。"
+        "请在工作台的 Python 环境中从 viewer 目录运行 python -m pip install -e '.[optical-flow]'"
+    )
+    try:
+        import cv2
+
+        major, minor = map(int, cv2.__version__.split(".")[:2])
+        functions = ("cvtColor", "calcOpticalFlowFarneback", "remap")
+        constants = ("COLOR_RGB2GRAY", "INTER_LINEAR", "BORDER_REPLICATE")
+        if ((4, 10) <= (major, minor) < (6, 0)
+                and all(callable(getattr(cv2, name, None)) for name in functions)
+                and all(hasattr(cv2, name) for name in constants)):
+            return cv2
+    except Exception as exc:
+        # An optional native module can fail to load when its binary dependencies are incompatible.
+        raise DatasetError(install_help) from exc
+    raise DatasetError(install_help)
+
+
+def optical_flow_available() -> bool:
+    try:
+        load_opencv()
+    except DatasetError:
+        return False
+    return True
+
+
 def embedded_image(episode: Episode, feature: str, ordinal: int) -> dict:
     value = episode.table[feature][ordinal].as_py()
     if not isinstance(value, dict):
@@ -186,10 +215,7 @@ def blend_samples(before: Episode, after: Episode, left: int, right: int, channe
         yield from (Sample(index, None, kind="display", message="过渡两端的相机分辨率不同") for index in indices)
         return
     if mode == "morph":
-        try:
-            import cv2
-        except ImportError as exc:
-            raise DatasetError("平滑变形需要 OpenCV，请重新安装工作台 Python 依赖") from exc
+        cv2 = load_opencv()
         gray0, gray1 = (cv2.cvtColor(pixels, cv2.COLOR_RGB2GRAY) for pixels in (pixels0, pixels1))
         forward, backward = (
             cv2.calcOpticalFlowFarneback(src, dst, None, 0.5, 3, 15, 3, 5, 1.1, 0)

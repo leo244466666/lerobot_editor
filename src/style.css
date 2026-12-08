@@ -293,9 +293,23 @@ small { font-size: 11px; }
 .dialog-heading h2 { font-size: 14px; }
 .dialog-form { display: grid; gap: 11px; padding: 14px; }
 .dialog-form label:not(.checkbox-row) { display: grid; gap: 5px; color: #c1cee0; font-size: 11px; }
-.dialog-form input:not([type="checkbox"]), .dialog-form select { width: 100%; border: 1px solid #3b485d; border-radius: 5px;
+.dialog-form input:not([type="checkbox"], [type="radio"]), .dialog-form select { width: 100%; border: 1px solid #3b485d; border-radius: 5px;
   color: #e9f0f9; background: var(--panel-deep); padding: 6px 8px; min-height: 33px; }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.transition-video { min-width: 0; margin: 0; padding: 0; border: 0; }
+.transition-video legend { padding: 0 0 5px; color: #c1cee0; font-size: 11px; }
+.transition-video-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.transition-video-option { position: relative; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-deep); }
+.dialog-form .transition-video-option label { display: flex; gap: 7px; align-items: center; min-height: 31px;
+  padding: 5px 7px; cursor: pointer; }
+.transition-video-option input { flex: 0 0 auto; margin: 0; accent-color: var(--accent); }
+.transition-video-option.unavailable { background: var(--panel); border-color: var(--line-soft); }
+.dialog-form .transition-video-option.unavailable label { color: var(--muted); cursor: not-allowed; }
+.transition-video-option input:disabled { pointer-events: none; }
+.transition-video-tooltip { position: absolute; right: 0; bottom: calc(100% + 4px); z-index: 1;
+  visibility: hidden; pointer-events: none; padding: 5px 7px; border: 1px solid #46536a; border-radius: 4px;
+  color: #e9f0f9; background: var(--raised); font-size: 11px; white-space: nowrap; }
+.transition-video-option:is(:hover, :focus-visible) .transition-video-tooltip { visibility: visible; }
 .dialog-footer { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 .dialog-footer > span { flex: 1; }
 .checkbox-row { display: flex; gap: 6px; align-items: center; color: #c5d0e0; font-size: 11px; }

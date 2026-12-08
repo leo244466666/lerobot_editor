@@ -16,6 +16,7 @@ export interface Configuration {
   workspace: string;
   exportDir: string;
   officialReaders: Version[];
+  opticalFlow: boolean;
 }
 
 export interface Dataset {

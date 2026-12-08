@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { FormEvent } from "react";
 import { errorText, projectPath, request } from "./api";
 import { Dialog } from "./Dialogs";
@@ -24,10 +24,12 @@ function validSettings(value: SmoothingSettings) {
     && Object.hasOwn(VIDEO_OPTIONS, value.video);
 }
 
-export function readSmoothingSettings() {
+export function readSmoothingSettings(opticalFlow: boolean): SmoothingSettings {
   try {
-    const value = { ...DEFAULT_SETTINGS, ...JSON.parse(window.localStorage.getItem(STORAGE) ?? "{}") };
-    if (validSettings(value)) return value as SmoothingSettings;
+    const value: SmoothingSettings = { ...DEFAULT_SETTINGS, ...JSON.parse(window.localStorage.getItem(STORAGE) ?? "{}") };
+    if (validSettings(value)) {
+      return !opticalFlow && value.video === "morph" ? { ...value, video: DEFAULT_SETTINGS.video } : value;
+    }
   } catch { /* Browser storage may be unavailable. */ }
   return DEFAULT_SETTINGS;
 }
@@ -36,10 +38,27 @@ export function storeSmoothingSettings(value: SmoothingSettings) {
   try { window.localStorage.setItem(STORAGE, JSON.stringify(value)); } catch { /* Keep the session setting. */ }
 }
 
-function VideoSelect({ value, change }: { value: TransitionVideo; change: (value: TransitionVideo) => void }) {
-  return <label>视频画面处理<select value={value} onChange={(event) => change(event.target.value as TransitionVideo)}>
-    {Object.entries(VIDEO_OPTIONS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-  </select></label>;
+function VideoSelect({ value, opticalFlow, change }: {
+  value: TransitionVideo; opticalFlow: boolean; change: (value: TransitionVideo) => void;
+}) {
+  const group = useId();
+  const tooltip = group + "-opencv";
+  return <fieldset className="transition-video">
+    <legend>视频画面处理</legend>
+    <div className="transition-video-choices">
+      {(Object.keys(VIDEO_OPTIONS) as TransitionVideo[]).map((mode) => {
+        const unavailable = mode === "morph" && !opticalFlow;
+        return <div key={mode} className={unavailable ? "transition-video-option unavailable" : "transition-video-option"}
+          tabIndex={unavailable ? 0 : undefined} aria-describedby={unavailable ? tooltip : undefined}>
+          <label><input type="radio" name={group} checked={value === mode} disabled={unavailable}
+            onChange={() => change(mode)} />{VIDEO_OPTIONS[mode]}</label>
+          {unavailable && <span id={tooltip} className="transition-video-tooltip" role="tooltip">
+            需安装cv环境，详情见对应文档
+          </span>}
+        </div>;
+      })}
+    </div>
+  </fieldset>;
 }
 
 const NUMBER_FIELDS = [
@@ -50,12 +69,13 @@ const NUMBER_FIELDS = [
   { name: "maxFrames", label: "每个接头的自动插帧上限", step: "1", min: 1 },
 ] as const;
 
-export function SmoothingSettingsDialog({ initial, close, save }: {
-  initial: SmoothingSettings; close: () => void; save: (value: SmoothingSettings) => void;
+export function SmoothingSettingsDialog({ initial, opticalFlow, close, save }: {
+  initial: SmoothingSettings; opticalFlow: boolean; close: () => void; save: (value: SmoothingSettings) => void;
 }) {
   const [draft, setDraft] = useState(initial);
+  const valid = validSettings(draft) && (opticalFlow || draft.video !== "morph");
   return <Dialog title="自动平滑设置" close={close}>
-    <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); if (validSettings(draft)) save(draft); }}>
+    <form className="dialog-form" onSubmit={(event) => { event.preventDefault(); if (valid) save(draft); }}>
       <p className="muted">位移或旋转超过对应阈值时自动启用。插入帧数按两个速度上限计算。</p>
       <div className="form-row">
         {NUMBER_FIELDS.map(({ name, label, step, min }) => <label key={name}>{label}
@@ -66,18 +86,19 @@ export function SmoothingSettingsDialog({ initial, close, save }: {
               setDraft((current) => ({ ...current, [name]: value }));
             }} />
         </label>)}
-        <VideoSelect value={draft.video} change={(video) => setDraft((current) => ({ ...current, video }))} />
       </div>
+      <VideoSelect value={draft.video} opticalFlow={opticalFlow} change={(video) => setDraft((current) => ({ ...current, video }))} />
       <div className="dialog-footer">
         <button className="button" type="button" onClick={close}>取消</button>
-        <button className="button primary" type="submit" disabled={!validSettings(draft)}>保存</button>
+        <button className="button primary" type="submit" disabled={!valid}>保存</button>
       </div>
     </form>
   </Dialog>;
 }
 
-export function SmoothingDialog({ project, seam, defaults, close, inspect, save }: {
-  project: Project; seam: Seam; defaults: SmoothingSettings; close: () => void; inspect: () => void;
+export function SmoothingDialog({ project, seam, defaults, opticalFlow, close, inspect, save }: {
+  project: Project; seam: Seam; defaults: SmoothingSettings; opticalFlow: boolean;
+  close: () => void; inspect: () => void;
   save: (draft: SmoothingDraft, onError: (message: string) => void) => Promise<boolean>;
 }) {
   const [enabled, setEnabled] = useState(seam.smoothing?.enabled ?? false);
@@ -102,7 +123,8 @@ export function SmoothingDialog({ project, seam, defaults, close, inspect, save 
   )) - 1) : null;
   const autoValid = suggested !== null && suggested <= defaults.maxFrames;
   const countValid = Number.isInteger(count) && count >= 1 && count <= MAX_FRAMES;
-  const valid = (!enabled || method !== "auto" || autoValid) && (method !== "fixed" || countValid);
+  const videoValid = !enabled || opticalFlow || video !== "morph";
+  const valid = videoValid && (!enabled || method !== "auto" || autoValid) && (method !== "fixed" || countValid);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -133,7 +155,7 @@ export function SmoothingDialog({ project, seam, defaults, close, inspect, save 
       </div>
       {method === "auto" && suggested !== null && !autoValid &&
         <p className="inline-warning">按当前速度需要超过 {defaults.maxFrames} 帧。可在齿轮设置中调整速度或帧数上限。</p>}
-      <VideoSelect value={video} change={setVideo} />
+      <VideoSelect value={video} opticalFlow={opticalFlow} change={setVideo} />
       {error && <p className="inline-error" role="alert">{error}</p>}
       <div className="dialog-footer">
         <button className="text-button" type="button" disabled={saving} onClick={inspect}>查看接头画面</button>

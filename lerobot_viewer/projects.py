@@ -17,6 +17,7 @@ from .formats import (
     INDEX_FIELDS, DatasetError, Episode, Source, digest, dimensions, encode_value,
     field_group, image_keys, load_episode, numeric_leaf, typed_array, video_keys,
 )
+from .media import load_opencv
 from .smoothing import blend_value, component_indices, frame_count, pose_fields, required_frames, settings, vector, video_mode, weight
 
 SCHEMA = """
@@ -412,6 +413,8 @@ class Editing:
             raise DatasetError("请选择是否启用及插帧方式")
         limits = settings(op.get("settings"))
         video = video_mode(op.get("video"))
+        if enabled and video == "morph":
+            load_opencv()
         count = frame_count(op.get("frames")) if method == "fixed" else 0
         if enabled and method == "auto":
             motion = self.motion(document, left, right, self.episodes([left, right]))
@@ -423,6 +426,8 @@ class Editing:
         clips = document["clips"]
         if len(clips) < 2:
             raise DatasetError("时间轴上还没有拼接点")
+        if limits["video"] == "morph":
+            load_opencv()
         loaded = self.episodes(clips)
         smoothing = document.setdefault("smoothing", {})
         applied, reasons = 0, []

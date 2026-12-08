@@ -19,9 +19,25 @@ npm run build
 
 在 Ubuntu 上把 `cd` 后的路径换成该机器的 `viewer` 项目目录。工作台的 Python 依赖由 `pyproject.toml` 管理，前端依赖由 `package.json` 管理。`npm run build` 会先从已安装的 Rerun 包复制本地 WASM，再生成 `dist/`。工作台环境负责读取 Parquet、解码和重编码视频，以及提供网页和 API。
 
-从旧版升级时，从 `viewer/` 再运行一次 `python -m pip install -e .`，安装光流变形使用的 OpenCV。重新构建前端后重启工作台。
-
 这里让 Conda 在同一环境中解析 PyAV 和 FFmpeg。RGB 视频导出用 `libx264`，12 位单通道深度视频用 `libx265`，并要求支持 `gray12le`。Conda 命令中的构建标签 `gpl_*` 对应包含这两个编码器的 FFmpeg 变体。[conda-forge PyAV 构建配方](https://github.com/conda-forge/av-feedstock/blob/main/recipe/meta.yaml) · [conda-forge FFmpeg 构建脚本](https://github.com/conda-forge/ffmpeg-feedstock/blob/main/recipe/build.sh)
+
+### OpenCV 光流依赖
+
+OpenCV 是可选依赖，仅用于 RGB 画面的「平滑变形（光流）」。工作台所用的 Python 环境如果已有可用的 OpenCV 4.10 或更新的 4.x，或者 OpenCV 5.x，可用 `python -m pip install -e .` 安装工作台并复用现有包。同一环境保留一个提供 `cv2` 的发行包。[OpenCV Python 发行包说明](https://pypi.org/project/opencv-python-headless/#installation-and-usage)
+
+打开网页时，工作台检查后端能否加载符合版本要求且包含所需光流接口的 `cv2`。如果检查失败，接头平滑和自动平滑的「平滑变形（光流）」选项会置灰，悬停时显示「需安装cv环境，详情见对应文档」。仍可选择保持左端帧、保持右端帧或交叉淡化。
+
+如果此前将自动平滑的画面方式设为光流，当前会话会沿用原来的阈值与速度设置，并使用「保持左端帧」处理画面。已经启用光流的接头可在接头设置里切换画面处理方式或关闭该处平滑。
+
+需要为新环境安装光流依赖时，从 `viewer/` 运行下列命令。可选依赖声明为 `opencv-python-headless>=4.10,<6`，允许 pip 从兼容的发行版中选择版本。
+
+```bash
+python -m pip install -e '.[optical-flow]'
+```
+
+安装后重启工作台服务并刷新网页，页面会重新读取光流可用状态。
+
+OpenCV 5.x 保留了光流和图像重映射的 Python 接口。其双线性重映射结果可能与 4.x 略有差异，光流预览会随 OpenCV 版本重新生成。[OpenCV 5 光流示例](https://docs.opencv.org/5.0/examples/samples_python_snippets_opt_flow_py.html) · [OpenCV 5 重映射说明](https://github.com/opencv/opencv/wiki/OpenCV-4-to-5-migration#accelerated-warping)
 
 ## 启动服务与打开数据
 
