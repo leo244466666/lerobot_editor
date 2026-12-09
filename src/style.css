@@ -150,6 +150,7 @@ small { font-size: 11px; }
 .editor-header { min-height: 46px; padding: 7px 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
   border-bottom: 1px solid var(--line); background: var(--panel-deep); }
 .editor-location, .editor-tools { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.editor-tools { flex-shrink: 0; }
 .editor-location button { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .editor-location strong { white-space: nowrap; }
 .editor-location svg { color: var(--muted); }
@@ -323,6 +324,13 @@ small { font-size: 11px; }
 .seam-image > div { display: flex; justify-content: center; align-items: center; flex-direction: column; gap: 6px; color: var(--muted); }
 .seam-image figcaption { color: var(--muted); padding: 5px 7px; font-size: 11px; }
 .seam-score, .job-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.export-directory-path { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.export-folders { display: grid; gap: 4px; max-height: min(46vh, 340px); overflow-y: auto;
+  padding: 5px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-deep); }
+.export-folders > p { padding: 7px; }
+.export-folders .export-folder { justify-content: flex-start; min-width: 0; }
+.export-folder > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.use-default-directory { margin-right: auto; }
 .export-job { padding: 7px; border: 1px solid var(--line); background: var(--panel-deep); display: grid; gap: 5px; border-radius: 5px; }
 .export-job .button { justify-self: end; }
 .export-job progress { width: 100%; height: 7px; accent-color: var(--accent); }

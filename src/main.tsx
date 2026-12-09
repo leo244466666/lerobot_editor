@@ -17,6 +17,7 @@ function App() {
   const [selected, setSelected] = useState<Dataset | null>(null);
   const [opened, setOpened] = useState<Opened | null>(null);
   const [insertion, setInsertion] = useState<InsertRequest | null>(null);
+  const [outputDirectory, setOutputDirectory] = useState<string | null>(null);
   const [issueRevision, setIssueRevision] = useState(0);
   const [loading, setLoading] = useState(false);
   const [failure, setFailure] = useState("");
@@ -80,6 +81,7 @@ function App() {
       </div><h1>{failure ? "连接本地工作台失败" : "正在连接本地工作台"}</h1></main>
         : opened ? <Editor key={opened.project.id} config={config} project={opened.project} episode={opened.episode}
           dataset={opened.dataset} insertion={insertion} onInsert={setInsertion}
+          outputDirectory={outputDirectory} onOutputDirectory={setOutputDirectory}
           onProject={(project) => setOpened((value) => value?.project.id === project.id ? { ...value, project } : value)}
           onDataset={() => showDataset(opened.dataset)} onIssueFound={() => setIssueRevision((value) => value + 1)} />
           : <DatasetOverview selected={selected} onOpen={(episode) => void showEpisode(episode)} revision={issueRevision} />}

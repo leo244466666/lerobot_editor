@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, ChevronRight, Download, LoaderCircle } from "lucide-react";
+import { AlertCircle, ChevronRight, Download, FolderOpen, LoaderCircle } from "lucide-react";
 import { edit, errorText, isAbort, post, preview, projectPath, request, RequestError, startExport } from "./api";
-import { ExportDialog, InsertDialog, IssuesDialog, SeamDialog, StationaryDialog, StationarySettingsDialog } from "./Dialogs";
+import { ExportDialog, ExportDirectoryDialog, InsertDialog, IssuesDialog, SeamDialog, StationaryDialog, StationarySettingsDialog } from "./Dialogs";
 import { Inspector } from "./Inspector";
 import { RerunPanel } from "./RerunPanel";
 import type { RerunControls } from "./RerunPanel";
@@ -22,6 +22,8 @@ interface Props {
   episode: EpisodeSummary;
   project: Project;
   insertion: InsertRequest | null;
+  outputDirectory: string | null;
+  onOutputDirectory: (path: string | null) => void;
   onInsert: (value: InsertRequest | null) => void;
   onProject: (project: Project) => void;
   onDataset: () => void;
@@ -66,7 +68,8 @@ function projectFrame(project: Project, previous: Frame | null, fallback: number
   return Math.max(0, Math.min(project.length - 1, sourceMatch ?? fallback));
 }
 
-export function Editor({ config, dataset, episode, project, insertion, onInsert, onProject, onDataset, onIssueFound }: Props) {
+export function Editor({ config, dataset, episode, project, insertion, outputDirectory, onOutputDirectory,
+  onInsert, onProject, onDataset, onIssueFound }: Props) {
   const [view, setView] = useState<ViewMode>("edited");
   const [display, setDisplay] = useState<Display | null>(null);
   const [cursor, setCursor] = useState(0);
@@ -90,7 +93,9 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
   const [stationaryTolerance, setStationaryTolerance] = useState(storedTolerance);
   const [stationarySettings, setStationarySettings] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [choosingDirectory, setChoosingDirectory] = useState(false);
   const [jobs, setJobs] = useState<ExportJob[]>([]);
+  const exportDirectory = outputDirectory ?? config.exportDir;
 
   const viewer = useRef<RerunControls>(null);
   const displayRef = useRef<Display | null>(null);
@@ -428,7 +433,7 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
   }, [syncJobs, hasJob]);
 
   async function submitExport(options: ExportOptions) {
-    const job = await startExport(project, options);
+    const job = await startExport(project, { ...options, output_dir: outputDirectory ?? undefined });
     if (mounted.current) setJobs((current) => [job, ...current.filter((entry) => entry.id !== job.id)]);
   }
 
@@ -460,6 +465,10 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
         </div>
         <button className="button" type="button" onClick={() => { void seek(target.current); setExporting(true); }}
           disabled={!project.length || mutating}><Download size={15} />{hasJob ? "导出任务" : "导出"}</button>
+        <button className="button" type="button" title={exportDirectory}
+          onClick={() => { void seek(target.current); setChoosingDirectory(true); }}>
+          <FolderOpen size={15} />导出目录
+        </button>
       </div>
     </div>
     {failure && <div className="editor-error" role="alert"><AlertCircle size={16} /><span>{failure}</span>
@@ -531,7 +540,12 @@ export function Editor({ config, dataset, episode, project, insertion, onInsert,
         if (ok) onInsert(null);
         return ok;
       }} />}
-    {exporting && <ExportDialog config={config} project={project} fields={recording?.fields ?? []}
+    {choosingDirectory && <ExportDirectoryDialog initial={exportDirectory} defaultDirectory={config.exportDir}
+      close={() => setChoosingDirectory(false)} choose={(path) => {
+        onOutputDirectory(path === config.exportDir ? null : path);
+        setChoosingDirectory(false);
+      }} />}
+    {exporting && <ExportDialog config={config} directory={exportDirectory} project={project} fields={recording?.fields ?? []}
       defaultVersion={dataset.version === "v3.0" ? "v3.0" : "v2.1"}
       close={() => setExporting(false)} submit={submitExport} jobs={jobs} cancel={(job) => void cancelJob(job)} />}
   </main>;

@@ -41,6 +41,7 @@ class Operation(BaseModel):
 class ExportRequest(BaseModel):
     revision: int = Field(ge=0)
     name: str = Field(min_length=1, max_length=160)
+    output_dir: str | None = Field(None, min_length=1)
     version: Version | None = None
     training: Literal["mask", "standard"] = "mask"
     smoothing_actions: Literal["absolute", "next_state", "delta_state", "mask"] | None = None
@@ -92,7 +93,7 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
     def config():
         initial_root = catalog.root_info(catalog.initial_root) if catalog.initial_root else None
         return {"initialRoot": initial_root,
-                "workspace": str(catalog.workspace), "exportDir": str(export_dir),
+                "workspace": str(catalog.workspace), "exportDir": str(exports.output),
                 "officialReaders": sorted(official_readers), "opticalFlow": optical_flow_available()}
 
     @app.get("/api/workspace/folders")

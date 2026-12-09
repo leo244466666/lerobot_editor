@@ -694,12 +694,12 @@ class ExportJobs:
     def __init__(self, db: Database, editing: Editing, output: Path, readers: dict[str, Path]):
         self.db = db
         self.editing = editing
-        self.output = output
+        self.output = output.expanduser().resolve()
         self.readers = readers
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="export")
         self.lock = threading.Lock()
         self.cancelled: dict[str, threading.Event] = {}
-        self.reserved: set[str] = set()
+        self.reserved: set[Path] = set()
         self.output.mkdir(parents=True, exist_ok=True)
         with self.db.connect() as conn:
             conn.executescript(JOB_SCHEMA)
@@ -725,25 +725,29 @@ class ExportJobs:
             raise DatasetError("请输入有效的单层输出目录名称")
         if request["version"] not in SUPPORTED:
             raise DatasetError("未知导出格式")
+        directory = self.editing.catalog.workspace_folder(request.get("output_dir") or str(self.output))
+        destination = directory / name
         for dataset in {state["dataset"], *(clip["dataset"] for clip in state["document"]["clips"])}:
             source, _ = self.editing.catalog.records(dataset, [])
-            if self.output.is_relative_to(source.root):
+            if destination.is_relative_to(source.root):
                 raise DatasetError("输出目录需要位于源数据集目录之外")
+        if not os.access(directory, os.W_OK | os.X_OK):
+            raise DatasetError("导出目录不可写，请选择有写入权限的文件夹")
         job = uuid.uuid4().hex
         with self.lock:
-            if name in self.reserved or os.path.lexists(self.output / name):
+            if destination in self.reserved or os.path.lexists(destination):
                 raise DatasetError("输出目录已存在，请使用新名称")
-            self.reserved.add(name)
+            self.reserved.add(destination)
             flag = self.cancelled[job] = threading.Event()
         try:
             with self.db.connect() as conn:
                 conn.execute("INSERT INTO exports VALUES (?,?,?,?,?,'queued','prepare',0,0,NULL,NULL)",
                              (job, state["id"], state["revision"], name, request["version"]))
-            self.pool.submit(self._run, job, name, state, request, flag)
+            self.pool.submit(self._run, job, destination, state, request, flag)
         except Exception:
             with self.lock:
                 self.cancelled.pop(job, None)
-                self.reserved.discard(name)
+                self.reserved.discard(destination)
             raise
         return self.get(job)
 
@@ -754,9 +758,9 @@ class ExportJobs:
                 flag.set()
         return self.get(job)
 
-    def _run(self, job: str, name: str, state: dict, request: dict, flag: threading.Event) -> None:
-        staging = self.output / f".lerobot-export-{job}"
-        destination = self.output / name
+    def _run(self, job: str, destination: Path, state: dict, request: dict, flag: threading.Event) -> None:
+        staging = destination.parent / f".lerobot-export-{job}"
+        staged = False
 
         def cancel():
             if flag.is_set():
@@ -770,6 +774,8 @@ class ExportJobs:
 
         try:
             progress("prepare", 0, 0, "准备导出目录")
+            staging.mkdir()
+            staged = True
             result = write_dataset(staging, self.editing, state, request, progress, cancel)
             interpreter = self.readers.get(request["version"])
             if interpreter:
@@ -783,6 +789,7 @@ class ExportJobs:
                 if os.path.lexists(destination):
                     raise DatasetError("输出目录已被占用")
                 staging.rename(destination)
+                staged = False
                 self.cancelled.pop(job, None)
             with self.db.connect() as conn:
                 conn.execute("""UPDATE exports SET state='done',stage='done',current=total,message=?,result=? WHERE id=?""",
@@ -794,11 +801,11 @@ class ExportJobs:
             with self.db.connect() as conn:
                 conn.execute("UPDATE exports SET state='failed',message=? WHERE id=?", (str(exc), job))
         finally:
-            if staging.is_dir():
+            if staged:
                 shutil.rmtree(staging, ignore_errors=True)
             with self.lock:
                 self.cancelled.pop(job, None)
-                self.reserved.discard(name)
+                self.reserved.discard(destination)
 
 
 def official_reader(interpreter: Path, root: Path, result: dict, cancel) -> None:

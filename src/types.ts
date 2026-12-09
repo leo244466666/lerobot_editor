@@ -249,6 +249,7 @@ export interface Assessment {
 
 export interface ExportOptions {
   name: string;
+  output_dir?: string;
   version: Version;
   training: "mask" | "standard";
   history_offsets: number[];

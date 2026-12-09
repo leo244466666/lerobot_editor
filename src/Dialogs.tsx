@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { AlertTriangle, Download, ImageOff, LoaderCircle, X } from "lucide-react";
+import { AlertTriangle, ArrowUp, ChevronRight, Download, Folder, ImageOff, LoaderCircle, X } from "lucide-react";
 import { datasetPath, errorText, isAbort, projectPath, request } from "./api";
 import type {
-  Assessment, Configuration, EpisodeSummary, ExportJob, ExportOptions, FieldSpec, FrameRange, Issues, Project, Seam, Version,
+  Assessment, Configuration, EpisodeSummary, ExportJob, ExportOptions, FieldSpec, FolderPage, FrameRange, Issues,
+  Project, Seam, Version,
 } from "./types";
 
 export function Dialog({ title, close, children, wide = false }: {
@@ -205,8 +206,81 @@ function parseOffsets(text: string): number[] {
   return [...new Set(parts.map(Number))];
 }
 
-export function ExportDialog({ config, project, fields, defaultVersion, close, submit, jobs, cancel }: {
-  config: Configuration; project: Project; fields: FieldSpec[]; defaultVersion: Version;
+export function ExportDirectoryDialog({ initial, defaultDirectory, close, choose }: {
+  initial: string; defaultDirectory: string; close: () => void; choose: (path: string) => void;
+}) {
+  const [input, setInput] = useState(initial);
+  const [folder, setFolder] = useState<FolderPage | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [failure, setFailure] = useState("");
+  const pending = useRef<AbortController | null>(null);
+  const browse = useCallback(async (path: string, offset = 0) => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    setFailure("");
+    try {
+      const query = new URLSearchParams({ parent: path, offset: String(offset) });
+      const page = await request<FolderPage>("/workspace/folders?" + query, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      setFolder((current) => offset > 0 && current?.path === page.path
+        ? { ...page, items: [...current.items, ...page.items] } : page);
+      setInput(page.path);
+    } catch (error) {
+      if (!controller.signal.aborted) setFailure(errorText(error));
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void browse(initial);
+    return () => pending.current?.abort();
+  }, [browse, initial]);
+
+  const selected = folder?.path === input ? folder.path : null;
+  return <Dialog title="选择导出目录" close={close}>
+    <div className="dialog-form">
+      <form className="catalog-folder-nav" onSubmit={(event) => {
+        event.preventDefault();
+        if (input && !loading) void browse(input);
+      }}>
+        <button className="button catalog-folder-up" type="button" aria-label="上一级" title="上一级"
+          disabled={loading || !folder?.parent} onClick={() => { if (folder?.parent) void browse(folder.parent); }}>
+          <ArrowUp size={15} />
+        </button>
+        <input aria-label="导出目录路径" title={input} value={input} placeholder="输入文件夹路径"
+          spellCheck={false} autoComplete="off" disabled={loading} onChange={(event) => {
+            setInput(event.target.value);
+            setFailure("");
+          }} />
+        <button className="button" type="submit" disabled={loading || !input}>定位</button>
+      </form>
+      {failure && <p className="inline-error" role="alert">{failure}</p>}
+      {loading && <p className="muted" role="status">正在读取文件夹</p>}
+      {folder && <div className="export-folders" key={folder.path} aria-busy={loading}>
+        {folder.items.map(({ path, label }) => <button key={path} type="button" className="button export-folder"
+          title={label} disabled={loading} onClick={() => void browse(path)}>
+          <Folder size={15} /><span>{label}</span><ChevronRight size={13} />
+        </button>)}
+        {!folder.items.length && <p className="muted">此目录没有子文件夹</p>}
+        {folder.next !== null && <button type="button" className="text-button" disabled={loading}
+          onClick={() => void browse(folder.path, folder.next ?? 0)}>加载更多</button>}
+      </div>}
+      <div className="dialog-footer">
+        <button type="button" className="text-button use-default-directory" title={defaultDirectory}
+          onClick={() => choose(defaultDirectory)}>使用默认目录</button>
+        <button type="button" className="button" onClick={close}>取消</button>
+        <button type="button" className="button primary" disabled={loading || selected === null}
+          onClick={() => { if (selected !== null) choose(selected); }}>选择此目录</button>
+      </div>
+    </div>
+  </Dialog>;
+}
+
+export function ExportDialog({ config, directory, project, fields, defaultVersion, close, submit, jobs, cancel }: {
+  config: Configuration; directory: string; project: Project; fields: FieldSpec[]; defaultVersion: Version;
   close: () => void; submit: (options: ExportOptions) => Promise<void>; jobs: ExportJob[];
   cancel: (job: ExportJob) => void;
 }) {
@@ -235,8 +309,8 @@ export function ExportDialog({ config, project, fields, defaultVersion, close, s
   }
   return <Dialog title="导出 LeRobot 数据集" close={close}>
     <form className="dialog-form" onSubmit={apply}>
+      <div className="export-directory-path"><small className="muted">导出目录</small><code>{directory}</code></div>
       <label>输出名称<input required value={name} onChange={(event) => setName(event.target.value)} /></label>
-      <small className="muted mono">{config.exportDir}</small>
       <div className="form-row">
         <label>导出格式<select value={version} onChange={(event) => setVersion(event.target.value as Version)}>
           <option>v2.1</option><option>v3.0</option>
