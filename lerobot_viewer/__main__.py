@@ -29,13 +29,15 @@ def main() -> None:
     roots = list(dict.fromkeys(absolute(path) for path in args.root))
     state_dir = absolute(args.state)
     output = absolute(args.output) if args.output else state_dir / "exports"
-    profiles = read_json(absolute(args.robot_profiles)) if args.robot_profiles else {}
+    profiles_path = absolute(args.robot_profiles) if args.robot_profiles else None
+    profiles = read_json(profiles_path) if profiles_path else {}
     if not isinstance(profiles, dict):
         parser.error("--robot-profiles must contain a JSON object")
     readers = {version: path.expanduser().absolute() for version, path in
                (("v2.1", args.reader_v21_python), ("v3.0", args.reader_v30_python)) if path}
     uvicorn.run(create_app(roots=roots, state_dir=state_dir, export_dir=output, dist=absolute(args.web),
-                           profiles=profiles, official_readers=readers), host="127.0.0.1", port=args.port)
+                           profiles=profiles, official_readers=readers,
+                           profiles_dir=profiles_path.parent if profiles_path else None), host="127.0.0.1", port=args.port)
 
 
 if __name__ == "__main__":

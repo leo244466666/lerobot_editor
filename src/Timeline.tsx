@@ -246,11 +246,11 @@ export function Timeline(props: Props) {
           : stationaryRanges?.length ? `${stationaryRanges.length} 段待处理`
           : stationaryRanges ? "没有待处理的静帧" : ""}</small>}
       <div className="timeline-tool-group">
-        <button type="button" className="button" disabled={!editable || !project.seams.length}
+        <button type="button" className="button" disabled={!editable || !project.seams.length || props.smoothingBusy}
           onClick={props.onAutoSmoothing}>
           {props.smoothingBusy ? <LoaderCircle size={14} className="spin" /> : <WandSparkles size={14} />}一键自动平滑
         </button>
-        <button type="button" className="icon-button" disabled={!editable} onClick={props.onSmoothingSettings}
+        <button type="button" className="icon-button" disabled={!editable || props.smoothingBusy} onClick={props.onSmoothingSettings}
           title="自动平滑设置" aria-label="自动平滑设置"><Settings size={15} /></button>
       </div>
       {props.smoothingStatus && <small className="muted" role="status">{props.smoothingStatus}</small>}

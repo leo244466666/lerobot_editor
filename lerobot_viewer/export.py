@@ -30,6 +30,7 @@ from .formats import (
     SUPPORTED, V21_DATA, V21_VIDEO, V30_DATA, V30_EPISODES, V30_VIDEO,
     DatasetError, Episode, encode_value, image_keys, numeric_leaf, typed_array, video_keys,
 )
+from .kinematics import PoseSolver
 from .media import blend_samples, blend_video_mode, depth_feature, embedded_image, issue_runs, samples
 from .projects import Blend, Editing, Run, blend_endpoints, compatible, natural_join, patched, runs, seam_key, timeline, total
 from .smoothing import ACTION_MODES, pose_fields, vector, weight
@@ -295,7 +296,8 @@ def partitions(editing: Editing, doc: dict, loaded, action_mode: str | None) -> 
 
 
 def materialize(editing: Editing, loaded, doc: dict, output: OutputEpisode, number: int, global_start: int, task: int,
-                fps: Fraction, request: dict, cancel: Callable[[], None]) -> tuple[pa.Table, list[dict]]:
+                fps: Fraction, request: dict, pose_solvers: dict[str, PoseSolver],
+                cancel: Callable[[], None]) -> tuple[pa.Table, list[dict]]:
     tables = []
     provenance = []
     offset = 0
@@ -349,6 +351,13 @@ def materialize(editing: Editing, loaded, doc: dict, output: OutputEpisode, numb
                     effective = typed_array(values, field.type)
                 arrays.append(effective)
         table = pa.Table.from_arrays(arrays, schema=fields)
+        solver = pose_solvers.get(section.key) if isinstance(section, Blend) else None
+        if solver is not None:
+            try:
+                # Use the joint coordinates after conversion to the exported column type.
+                table = solver.fill(table, cancel)
+            except (ValueError, TypeError, OverflowError, pa.ArrowException, RuntimeError) as exc:
+                raise DatasetError(f"时间轴第 {section.output} 帧开始的接头位姿解算失败：{exc}") from exc
         if tables:
             original = tables[0].schema
             if set(original.names) != set(table.column_names):
@@ -364,7 +373,7 @@ def materialize(editing: Editing, loaded, doc: dict, output: OutputEpisode, numb
                     "episode_index": number, "index": global_start + position, "frame_index": position,
                     "timeline_frame": section.output + ordinal, "synthetic": True, "invalid_action": position in output.invalid_actions,
                     "transition": {"key": section.key, "step": ordinal + 1, "frames": length, "weight": weight(ordinal, length),
-                                   "video": section.video,
+                                   "video": section.video, "pose_fields": list(solver.fields) if solver else [],
                                    "left": source_trace(ep, left, section.left["id"]),
                                    "right": source_trace(after, right, section.right["id"])},
                     "cameras": {}, "edits": {},
@@ -515,16 +524,29 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
         if missing := required - set(ep.table.column_names):
             raise DatasetError("Parquet 缺少声明的字段：" + ", ".join(sorted(missing)))
     action_mode = request.get("smoothing_actions")
-    has_blend = any(isinstance(section, Blend) for section in timeline(doc))
-    if has_blend and action_mode not in ACTION_MODES:
+    blends = [section for section in timeline(doc) if isinstance(section, Blend)]
+    if blends and action_mode not in ACTION_MODES:
         raise DatasetError("导出含合成帧的工程时，请先选择动作语义")
-    if has_blend and action_mode == "delta_state":
+    if blends and action_mode == "delta_state":
         field = request.get("smoothing_state_field", "observation.state")
         for ep in loaded.values():
             profile = editing.profile(ep.source)
             if (profile.get("fields", {}).get(field, {}).get("quaternion_indices")
                     or any(pose.field == field and pose.xyzw for pose in pose_fields(ep.source, profile))):
                 raise DatasetError("逐分量差值模式只适用于线性坐标，四元数动作请使用绝对目标")
+    pose_solvers: dict[str, PoseSolver] = {}
+    models: dict[tuple[str, ...], PoseSolver] = {}
+    for section in blends:
+        if section.reconstruct_pose:
+            cancel()
+            before, after, _, _ = blend_endpoints(section, loaded)
+            pair = tuple(sorted({before.source.id, after.source.id}))
+            if pair not in models:
+                try:
+                    models[pair] = editing.pose_solver((before.source, after.source))
+                except DatasetError as exc:
+                    raise DatasetError(f"时间轴第 {section.output} 帧开始的接头无法解算末端位姿：{exc}") from exc
+            pose_solvers[section.key] = models[pair]
     output = partitions(editing, doc, loaded, action_mode)
     invalid_actions = sum(len(item.invalid_actions) for item in output)
     synthetic_frames = sum(len(item.synthetic) for item in output)
@@ -572,7 +594,7 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
                     cancel()
                     on_progress("write", number, len(output), f"正在导出 episode {number}")
                     table, trace = materialize(editing, loaded, doc, item, number, global_start,
-                                               task_ids[item.task], fps, request, cancel)
+                                               task_ids[item.task], fps, request, pose_solvers, cancel)
                     data_stats = table_stats(table, v3)
                     for camera in videos + images:
                         count = 0
@@ -683,6 +705,7 @@ def write_dataset(root: Path, editing: Editing, state: dict, request: dict, on_p
     result = {
         "project": state["id"], "revision": state["revision"], "version": version,
         "episodes": len(output), "frames": global_start, "invalidActions": invalid_actions, "syntheticFrames": synthetic_frames,
+        "reconstructedPoseFrames": sum(section.length for section in blends if section.key in pose_solvers),
         "validStarts": valid_count, "historyOffsets": request["history_offsets"],
         "actionOffsets": request["action_offsets"], "training": request["training"],
         "smoothingActions": action_mode, "smoothingStateField": request.get("smoothing_state_field"),

@@ -7,7 +7,8 @@ import math
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Iterator
+from pathlib import Path
+from typing import Iterable, Iterator
 
 import numpy as np
 import pyarrow as pa
@@ -17,6 +18,7 @@ from .formats import (
     INDEX_FIELDS, DatasetError, Episode, Source, digest, dimensions, encode_value,
     field_group, image_keys, load_episode, numeric_leaf, typed_array, video_keys,
 )
+from .kinematics import PoseSolver, prepare_pose_solver
 from .media import load_opencv
 from .smoothing import blend_value, component_indices, frame_count, pose_fields, required_frames, settings, vector, video_mode, weight
 
@@ -88,6 +90,7 @@ class Blend:
     output: int
     length: int
     video: str
+    reconstruct_pose: bool = False
 
     @property
     def key(self) -> str:
@@ -106,7 +109,8 @@ def timeline(document: dict) -> Iterator[Run | Blend]:
             right = clips[index + 1]
             transition = smoothing.get(seam_key(clip, right))
             if transition and transition["enabled"]:
-                yield Blend(clip, right, offset, transition["frames"], transition["video"])
+                yield Blend(clip, right, offset, transition["frames"], transition["video"],
+                            transition.get("reconstructPose", False))
                 offset += transition["frames"]
 
 
@@ -204,9 +208,10 @@ def compatible(base: Source, other: Source) -> None:
 
 
 class Editing:
-    def __init__(self, catalog: Catalog, profiles: dict):
+    def __init__(self, catalog: Catalog, profiles: dict, profiles_dir: Path | None = None):
         self.catalog = catalog
         self.profiles = profiles
+        self.profiles_dir = profiles_dir or Path.cwd()
 
     def profile(self, source: Source) -> dict:
         return self.profiles.get(str(source.root), self.profiles.get(source.info.get("robot_type"), {}))
@@ -272,6 +277,47 @@ class Editing:
         if not selected or selected.keys() - numeric:
             raise DatasetError(f"无法读取 {episode.source.root.name} 的关节角，请在机器人配置的 joints 中指定字段和分量")
         return tuple(sorted(selected.items()))
+
+    def joint_endpoints(self, document: dict, left: dict, right: dict, loaded) -> dict[
+        str, tuple[tuple[int, ...] | None, np.ndarray, np.ndarray]
+    ]:
+        before, after, i, j = cut_endpoints(left, right, loaded)
+        layout = self.joint_columns(before)
+        if layout != self.joint_columns(after):
+            raise DatasetError("接头两侧的关节字段或分量配置不一致")
+        result = {}
+        for name, indices in layout:
+            a = np.asarray(patched(document, left, i, name, before.table[name][i].as_py()), dtype=object)
+            b = np.asarray(patched(document, right, j, name, after.table[name][j].as_py()), dtype=object)
+            if a.shape != b.shape or (indices is not None and indices[-1] >= a.size):
+                raise DatasetError(f"接头两侧的关节字段 {name} 形状或索引不一致")
+            if indices is not None:
+                a, b = a.reshape(-1)[list(indices)], b.reshape(-1)[list(indices)]
+            start, end = vector(a), vector(b)
+            if start is None or end is None:
+                raise DatasetError(f"接头两侧的关节字段 {name} 需要有效的数值")
+            result[name] = indices, start, end
+        return result
+
+    def pose_solver(self, sources: Iterable[Source]) -> PoseSolver:
+        unique = {source.id: source for source in sources}
+        solver = None
+        for source in unique.values():
+            candidate = prepare_pose_solver(source, self.profile(source), self.profiles_dir)
+            if solver is not None and solver != candidate:
+                raise DatasetError("末端位姿解算需要接头两侧使用同一 URDF 和字段映射")
+            solver = candidate
+        if solver is None:
+            raise DatasetError("时间轴没有可解算末端位姿的片段")
+        return solver
+
+    def pose_reconstruction(self, document: dict, key: str | None) -> dict:
+        clips = cut_pair(document, key) if key is not None else document["clips"]
+        try:
+            self.pose_solver(self.catalog.records(dataset, [])[0] for dataset in {clip["dataset"] for clip in clips})
+        except (DatasetError, Missing) as exc:
+            return {"available": False, "reason": str(exc)}
+        return {"available": True, "reason": None}
 
     def stationary_ranges(self, document: dict, tolerance: float = 0.0) -> list[dict]:
         if not math.isfinite(tolerance) or tolerance < 0:
@@ -397,30 +443,24 @@ class Editing:
         return {"position": max(positions), "rotation": max(angles) if angles else None,
                 "fps": before.source.fps, "poses": [pose.name for pose in a]}
 
-    def smoothing_info(self, document: dict, key: str) -> dict:
-        left, right = cut_pair(document, key)
-        try:
-            motion = self.motion(document, left, right, self.episodes([left, right]))
-        except DatasetError as exc:
-            return {"motion": None, "reason": str(exc)}
-        return {"motion": motion, "reason": None}
-
     def set_smoothing(self, document: dict, op: dict) -> None:
         key = op.get("key")
         left, right = cut_pair(document, key)
-        enabled, method = op.get("enabled"), op.get("method")
-        if type(enabled) is not bool or method not in ("auto", "fixed"):
-            raise DatasetError("请选择是否启用及插帧方式")
-        limits = settings(op.get("settings"))
+        enabled, reconstruct = op.get("enabled"), op.get("reconstructPose", False)
+        if type(enabled) is not bool or type(reconstruct) is not bool:
+            raise DatasetError("请选择是否启用平滑及末端位姿解算")
         video = video_mode(op.get("video"))
-        if enabled and video == "morph":
-            load_opencv()
-        count = frame_count(op.get("frames")) if method == "fixed" else 0
-        if enabled and method == "auto":
-            motion = self.motion(document, left, right, self.episodes([left, right]))
-            count = required_frames(motion, motion["fps"], limits)
-        document.setdefault("smoothing", {})[key] = {"enabled": enabled, "method": method, "frames": count,
-                                                    "video": video, "automatic": False, "settings": limits}
+        count = frame_count(op.get("frames"))
+        if enabled:
+            loaded = self.episodes([left, right])
+            self.joint_endpoints(document, left, right, loaded)
+            if video == "morph":
+                load_opencv()
+            if reconstruct:
+                self.pose_solver(episode.source for episode in loaded.values())
+        document.setdefault("smoothing", {})[key] = {"enabled": enabled, "method": "fixed", "frames": count,
+                                                    "video": video, "automatic": False,
+                                                    "reconstructPose": reconstruct}
 
     def auto_smoothing(self, document: dict, limits: dict) -> None:
         clips = document["clips"]
@@ -429,6 +469,8 @@ class Editing:
         if limits["video"] == "morph":
             load_opencv()
         loaded = self.episodes(clips)
+        if limits["reconstructPose"]:
+            self.pose_solver(episode.source for episode in loaded.values())
         smoothing = document.setdefault("smoothing", {})
         applied, reasons = 0, []
         for left, right in zip(clips, clips[1:]):
@@ -442,28 +484,17 @@ class Editing:
                         and (motion["rotation"] or 0) <= limits["rotationThreshold"]):
                     continue
                 count = required_frames(motion, motion["fps"], limits)
+                if limits["reconstructPose"]:
+                    self.joint_endpoints(document, left, right, loaded)
             except DatasetError as exc:
                 reasons.append(str(exc))
                 continue
             smoothing[key] = {"enabled": True, "method": "auto", "frames": count, "video": limits["video"],
-                              "automatic": True, "settings": limits}
+                              "automatic": True, "settings": limits, "reconstructPose": limits["reconstructPose"]}
             applied += 1
         if not applied:
             detail = "。".join(dict.fromkeys(reasons[:3]))
             raise DatasetError(detail or "没有待处理的接头超过位姿差异阈值")
-
-    def refresh_smoothing(self, document: dict, clip: dict, ordinal: int) -> None:
-        for left, right in zip(document["clips"], document["clips"][1:]):
-            if not ((left["id"] == clip["id"] and ordinal == left["end"] - 1)
-                    or (right["id"] == clip["id"] and ordinal == right["start"])):
-                continue
-            config = document.get("smoothing", {}).get(seam_key(left, right))
-            if config and config["enabled"] and config["method"] == "auto":
-                try:
-                    motion = self.motion(document, left, right, self.episodes([left, right]))
-                    config["frames"] = required_frames(motion, motion["fps"], config["settings"])
-                except DatasetError as exc:
-                    config.update(enabled=False, reason=str(exc))
 
     def blend_rows(self, document: dict, section: Blend, loaded, names: list[str],
                    absolute_actions: bool = False) -> Iterator[dict]:
@@ -479,9 +510,11 @@ class Editing:
         except DatasetError:
             pass
         try:
-            motion_fields.update(name for name, _ in self.joint_columns(before))
+            joints = self.joint_endpoints(document, section.left, section.right, loaded)
         except DatasetError:
-            pass
+            # Earlier projects may contain blends saved without usable joint data.
+            joints = {}
+        motion_fields.update(joints)
         columns = []
         for name in names:
             field = before.table.schema.field(name)
@@ -503,11 +536,20 @@ class Editing:
             columns.append((name, left, right, interpolate, integral, axes))
         for index in range(section.length):
             t = weight(index, section.length)
-            yield {
-                name: blend_value(left, right, t, integral=integral, rotations=axes)
-                if interpolate else (left if t < 0.5 else right)
-                for name, left, right, interpolate, integral, axes in columns
-            }
+            row = {}
+            for name, left, right, interpolate, integral, axes in columns:
+                value = blend_value(left, right, t, integral=integral, rotations=axes) if interpolate else (
+                    left if t < 0.5 else right
+                )
+                if name in joints:
+                    indices, start, end = joints[name]
+                    if indices is not None:
+                        shaped = np.array(value, dtype=object)
+                        samples = (1 - t) * start + t * end
+                        shaped.reshape(-1)[list(indices)] = [round(float(item)) for item in samples] if integral else samples
+                        value = shaped.tolist()
+                row[name] = value
+            yield row
 
     def coerce_value(self, episode: Episode, ordinal: int, name: str, flat: list):
         if name not in episode.table.column_names or name in INDEX_FIELDS:
@@ -702,7 +744,6 @@ class Editing:
             if run.start in (clip["start"], clip["end"] - 1):
                 document["approvals"] = {key: value for key, value in document["approvals"].items()
                                          if clip["id"] not in key.split(":")}
-                self.refresh_smoothing(document, clip, run.start)
         elif kind == "join":
             key = op.get("key")
             result = self.assessment(document, key)

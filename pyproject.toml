@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lerobot-viewer-workbench"
-version = "1.0.2"
+version = "1.0.3"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 dependencies = [
@@ -20,6 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 optical-flow = ["opencv-python-headless>=4.10,<6"]
+kinematics = ["pin>=3.9,<5"]
 
 [project.scripts]
 lerobot-viewer = "lerobot_viewer.__main__:main"

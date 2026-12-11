@@ -101,23 +101,24 @@ export interface SmoothingSettings {
   maxAngularSpeed: number;
   maxFrames: number;
   video: TransitionVideo;
+  reconstructPose: boolean;
 }
 
 export interface SmoothingDraft {
   enabled: boolean;
-  method: "auto" | "fixed";
   frames: number;
   video: TransitionVideo;
-  settings: SmoothingSettings;
+  reconstructPose: boolean;
 }
 
-export interface Smoothing extends SmoothingDraft {
+export interface Smoothing extends Omit<SmoothingDraft, "reconstructPose"> {
   automatic: boolean;
+  reconstructPose?: boolean;
   reason?: string;
 }
 
-export interface SmoothingInfo {
-  motion: { position: number; rotation: number | null; fps: number; poses: string[] } | null;
+export interface PoseReconstruction {
+  available: boolean;
   reason: string | null;
 }
 
@@ -275,6 +276,7 @@ export interface ExportJob {
     frames: number;
     invalidActions: number;
     syntheticFrames?: number;
+    reconstructedPoseFrames?: number;
     validStarts: number;
     officialReadback: boolean;
   };

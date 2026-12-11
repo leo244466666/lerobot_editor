@@ -15,7 +15,7 @@ PEAK_SLOPE = 1.875
 DEFAULT_SETTINGS = {
     "positionThreshold": 0.005, "rotationThreshold": 3.0,
     "maxLinearSpeed": 0.15, "maxAngularSpeed": 60.0,
-    "maxFrames": 300, "video": "hold_left",
+    "maxFrames": 300, "video": "hold_left", "reconstructPose": False,
 }
 POSE_FIELDS = {"ee_pose", "eef_pose", "end_effector_pose", "tcp_pose", "tool_pose"}
 POSITION_UNITS = {"m": 1.0, "cm": 0.01, "mm": 0.001}
@@ -33,6 +33,8 @@ def settings(value: object) -> dict:
             raise DatasetError("速度上限必须大于 0")
     frame_count(result["maxFrames"])
     video_mode(result["video"])
+    if type(result["reconstructPose"]) is not bool:
+        raise DatasetError("请选择导出时是否解算末端位姿")
     return {key: result[key] for key in DEFAULT_SETTINGS}
 
 
@@ -96,6 +98,7 @@ class Pose:
     xyzw: tuple[int, ...]
     meters: tuple[float, ...]
     coordinate: str | None
+    shape: tuple[int, ...]
 
     def read(self, value) -> tuple[np.ndarray, np.ndarray | None]:
         try:
@@ -118,7 +121,9 @@ def component_indices(value, size: int, label: str) -> tuple[int, ...]:
 
 def pose_fields(source: Source, profile: dict) -> list[Pose]:
     features = source.info["features"]
-    field_rules = profile.get("fields", {})
+    field_rules = profile.get("fields") or {}
+    if not isinstance(field_rules, dict):
+        raise DatasetError("机器人配置的 fields 必须为对象")
     configured = profile.get("poses") or {}
     if not isinstance(configured, dict):
         raise DatasetError("机器人配置的 poses 必须为对象")
@@ -133,6 +138,8 @@ def pose_fields(source: Source, profile: dict) -> list[Pose]:
             raise DatasetError(f"机器人配置的 {name} 缺少有效位姿字段")
         field = rule["field"]
         feature, metadata = features[field], field_rules.get(field, {})
+        if not isinstance(metadata, dict):
+            raise DatasetError(f"机器人配置的 fields.{field} 必须为对象")
         shape = feature.get("shape") or [7]
         if not isinstance(shape, (list, tuple)) or any(type(size) is not int or size < 1 for size in shape):
             raise DatasetError(f"{name} 的位姿字段维数无效")
@@ -166,7 +173,7 @@ def pose_fields(source: Source, profile: dict) -> list[Pose]:
                 raise DatasetError(f"{name} 的位置单位不明确，请配置 scale_to_meters")
             meters = tuple(POSITION_UNITS[unit] for unit in units)
         coordinate = metadata.get("frame") or feature.get("frame") or feature.get("coordinate_system")
-        result.append(Pose(name, field, xyz, xyzw, meters, coordinate))
+        result.append(Pose(name, field, xyz, xyzw, meters, coordinate, tuple(shape)))
     return sorted(result, key=lambda pose: pose.name)
 
 

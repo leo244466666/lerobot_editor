@@ -6,7 +6,9 @@ import { ExportDialog, ExportDirectoryDialog, InsertDialog, IssuesDialog, SeamDi
 import { Inspector } from "./Inspector";
 import { RerunPanel } from "./RerunPanel";
 import type { RerunControls } from "./RerunPanel";
-import { readSmoothingSettings, SmoothingDialog, SmoothingSettingsDialog, storeSmoothingSettings } from "./Smoothing";
+import {
+  readSmoothingSettings, requestPoseReconstruction, SmoothingDialog, SmoothingSettingsDialog, storeSmoothingSettings,
+} from "./Smoothing";
 import { Timeline } from "./Timeline";
 import type { Lane } from "./Timeline";
 import type {
@@ -359,14 +361,26 @@ export function Editor({ config, dataset, episode, project, insertion, outputDir
   }
 
   async function autoSmoothing() {
-    if (changing.current || view !== "edited") return;
+    if (changing.current || smoothingBusy || view !== "edited") return;
     setSmoothingBusy(true);
     setSmoothingStatus("");
     try {
-      await apply({ kind: "autoSmoothing", settings: smoothing }, { onSaved: (updated) => {
+      let settings = smoothing;
+      if (settings.reconstructPose) {
+        const availability = await requestPoseReconstruction(project);
+        if (!mounted.current || context.current.project.revision !== project.revision || context.current.view !== "edited") return;
+        if (!availability.available) settings = { ...settings, reconstructPose: false };
+      }
+      await apply({ kind: "autoSmoothing", settings }, { onSaved: (updated) => {
         const active = updated.seams.filter((item) => item.smoothing?.enabled).length;
-        setSmoothingStatus(active + " 处接头已启用平滑");
+        const poseUnavailable = smoothing.reconstructPose && !settings.reconstructPose;
+        setSmoothingStatus(active + " 处接头已启用平滑" + (poseUnavailable ? " · 末端位姿解算不可用" : ""));
       } });
+    } catch (error) {
+      if (mounted.current) {
+        setFailure(errorText(error));
+        refreshConflictedProject(error);
+      }
     } finally {
       if (mounted.current) setSmoothingBusy(false);
     }
@@ -512,9 +526,9 @@ export function Editor({ config, dataset, episode, project, insertion, outputDir
     {issues && <IssuesDialog episode={issues} close={() => setIssues(null)} />}
     {stationarySettings && <StationarySettingsDialog tolerance={stationaryTolerance}
       close={() => setStationarySettings(false)} save={saveStationaryTolerance} />}
-    {smoothingSettings && <SmoothingSettingsDialog initial={smoothing} opticalFlow={config.opticalFlow}
+    {smoothingSettings && <SmoothingSettingsDialog project={project} initial={smoothing} opticalFlow={config.opticalFlow}
       close={() => setSmoothingSettings(false)} save={saveSmoothingSettings} />}
-    {cut && <SmoothingDialog key={cut.key + ":" + project.revision} project={project} seam={cut} defaults={smoothing}
+    {cut && <SmoothingDialog key={cut.key + ":" + project.revision} project={project} seam={cut} defaultVideo={smoothing.video}
       opticalFlow={config.opticalFlow}
       close={() => setCutKey(null)} inspect={() => { setCutKey(null); setSeam(cut); }}
       save={(draft, onError) => apply({ kind: "setSmoothing", key: cut.key, ...draft }, {

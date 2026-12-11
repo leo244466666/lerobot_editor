@@ -191,6 +191,7 @@ export function JobSummary({ job, cancel }: { job: ExportJob; cancel?: () => voi
       <code>{job.result.path}</code>
       <span>{job.result.episodes} 条 episode · {job.result.frames} 帧 · {job.result.validStarts} 个可训练起点</span>
       {Boolean(job.result.syntheticFrames) && <span>含 {job.result.syntheticFrames} 帧平滑插帧</span>}
+      {Boolean(job.result.reconstructedPoseFrames) && <span>已解算 {job.result.reconstructedPoseFrames} 帧末端位姿</span>}
       {job.result.invalidActions > 0 && <span className="inline-warning">训练时使用导出的索引以排除无效动作</span>}
       <span>{job.result.officialReadback ? "已通过配置的官方读取器回读" : "已生成导出文件，官方读取器待配置"}</span>
     </div>}

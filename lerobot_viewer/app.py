@@ -51,10 +51,10 @@ class ExportRequest(BaseModel):
 
 
 def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Path,
-               profiles: dict, official_readers: dict[str, Path]) -> FastAPI:
+               profiles: dict, official_readers: dict[str, Path], profiles_dir: Path | None = None) -> FastAPI:
     db = Database(state_dir / "workbench.sqlite3")
     catalog = Catalog(db, roots)
-    editing = Editing(catalog, profiles)
+    editing = Editing(catalog, profiles, profiles_dir)
     projects = Projects(db, editing)
     previews = Previews(editing, state_dir / "recordings")
     exports = ExportJobs(db, editing, export_dir, official_readers)
@@ -175,12 +175,12 @@ def create_app(*, roots: list[Path], state_dir: Path, export_dir: Path, dist: Pa
             raise Conflict("工程版本已变化")
         return editing.assessment(state["document"], key)
 
-    @app.get("/api/projects/{project}/seams/{key}/smoothing")
-    def smoothing_info(project: str, key: str, rev: int = Query(ge=0)):
+    @app.get("/api/projects/{project}/pose-reconstruction")
+    def pose_reconstruction(project: str, rev: int = Query(ge=0), key: str | None = None):
         state = projects.get(project)
         if state["revision"] != rev:
             raise Conflict("工程版本已变化")
-        return editing.smoothing_info(state["document"], key)
+        return editing.pose_reconstruction(state["document"], key)
 
     @app.get("/api/projects/{project}/frames/{frame}/image")
     def still(project: str, frame: int, rev: int = Query(ge=0), channel: str = Query(min_length=1)):
